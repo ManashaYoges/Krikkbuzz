@@ -1,0 +1,361 @@
+"""Phase 3 tests (FakeDatabase): WebSocket broadcasting, isolation, and zero-gap replay."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from fastapi.testclient import TestClient
+import pytest
+from starlette.websockets import WebSocketDisconnect
+
+from app.core.config import Settings
+from app.core.database import ensure_indexes
+from app.core.seed import seed_admin_user
+from app.main import create_app
+from app.models.match import SimulateBallRequest
+from app.repositories.ball_repository import BallRepository
+from app.repositories.match_repository import MatchRepository, build_default_demo_match
+from app.services.match_service import MatchService
+from app.ws.manager import ConnectionManager, build_ws_event
+from tests.conftest import (
+    TEST_ADMIN_EMAIL,
+    TEST_ADMIN_PASSWORD,
+    TEST_JWT_SECRET,
+    FakeDatabase,
+    FakeDatabaseManager,
+)
+
+
+def _make_sync_app(fake_db: FakeDatabase):
+    settings = Settings(
+        APP_ENV="test",
+        JWT_SECRET_KEY=TEST_JWT_SECRET,
+        JWT_ALGORITHM="HS256",
+        JWT_EXPIRE_MINUTES=60,
+        SEED_ADMIN_EMAIL=TEST_ADMIN_EMAIL,
+        SEED_ADMIN_PASSWORD=TEST_ADMIN_PASSWORD,
+        SIMULATOR_ENABLED=False,
+        LOG_LEVEL="WARNING",
+    )
+    db_manager = FakeDatabaseManager(fake_db)
+    ws_manager = ConnectionManager(
+        heartbeat_interval_seconds=0.05,
+        heartbeat_timeout_seconds=0.5,
+    )
+    app = create_app(
+        settings_override=settings,
+        db_manager_override=db_manager,
+        ws_manager_override=ws_manager,
+        start_simulator=False,
+    )
+    return app, settings, ws_manager
+
+
+def _create_second_match_doc() -> dict[str, Any]:
+    doc = build_default_demo_match()
+    doc["_id"] = "other-match"
+    doc["title"] = "England vs SA — Match 2"
+    doc["is_demo"] = False
+    return doc
+
+
+def _login_sync(client: TestClient) -> str:
+    resp = client.post(
+        "/api/auth/login",
+        json={"email": TEST_ADMIN_EMAIL, "password": TEST_ADMIN_PASSWORD},
+    )
+    assert resp.status_code == 200
+    return resp.json()["access_token"]
+
+
+def _recv_until_replay_complete(ws) -> list[dict[str, Any]]:
+    frames: list[dict[str, Any]] = []
+    while True:
+        msg = ws.receive_json()
+        if msg["type"] == "ping":
+            continue
+        frames.append(msg)
+        if msg["type"] == "replay_complete":
+            return frames
+
+
+def test_ws_rejects_invalid_params_unknown_match_and_bad_token() -> None:
+    fake_db = FakeDatabase(ping_ok=True)
+    app, _, _ = _make_sync_app(fake_db)
+
+    with TestClient(app) as client:
+        with pytest.raises(WebSocketDisconnect) as exc1:
+            with client.websocket_connect("/ws"):
+                pass
+        assert exc1.value.code == 1008
+
+        with pytest.raises(WebSocketDisconnect) as exc2:
+            with client.websocket_connect("/ws?matchId=demo&since=notanint"):
+                pass
+        assert exc2.value.code == 1008
+
+        with pytest.raises(WebSocketDisconnect) as exc3:
+            with client.websocket_connect("/ws?matchId=demo&since=-3"):
+                pass
+        assert exc3.value.code == 1008
+
+        with pytest.raises(WebSocketDisconnect) as exc4:
+            with client.websocket_connect("/ws?matchId=demo&token=invalid.jwt.token"):
+                pass
+        assert exc4.value.code == 1008
+
+        with pytest.raises(WebSocketDisconnect) as exc5:
+            with client.websocket_connect("/ws?matchId=nonexistent&since=0"):
+                pass
+        assert exc5.value.code == 4404
+
+
+def test_ws_live_broadcast_multiple_clients_and_match_isolation() -> None:
+    fake_db = FakeDatabase(ping_ok=True)
+    asyncio.run(fake_db.matches.insert_one(_create_second_match_doc()))
+    app, _, ws_manager = _make_sync_app(fake_db)
+
+    with TestClient(app) as client:
+        token = _login_sync(client)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        with (
+            client.websocket_connect("/ws?matchId=demo&since=0") as ws_demo_1,
+            client.websocket_connect("/ws?matchId=demo&since=0") as ws_demo_2,
+            client.websocket_connect("/ws?matchId=other-match&since=0") as ws_other,
+        ):
+            assert _recv_until_replay_complete(ws_demo_1)[-1]["type"] == "replay_complete"
+            assert _recv_until_replay_complete(ws_demo_2)[-1]["type"] == "replay_complete"
+            assert _recv_until_replay_complete(ws_other)[-1]["type"] == "replay_complete"
+            assert ws_manager.room_size("demo") == 2
+            assert ws_manager.room_size("other-match") == 1
+
+            # Emit ball to demo match -> both demo sockets receive, other-match receives NOTHING.
+            r1 = client.post(
+                "/api/matches/demo/simulate",
+                json={"event_type": "four"},
+                headers=headers,
+            )
+            assert r1.status_code == 201
+
+            def next_ball(ws) -> dict[str, Any]:
+                while True:
+                    frame = ws.receive_json()
+                    if frame["type"] == "ping":
+                        ws.send_json({"type": "pong"})
+                        continue
+                    return frame
+
+            b1 = next_ball(ws_demo_1)
+            b2 = next_ball(ws_demo_2)
+            assert b1["type"] == "ball" and b1["seq"] == 1 and b1["match_id"] == "demo"
+            assert b2["type"] == "ball" and b2["seq"] == 1 and b2["match_id"] == "demo"
+
+            # Emit ball to other-match -> only other-match receives seq=1.
+            r2 = client.post(
+                "/api/matches/other-match/simulate",
+                json={"event_type": "six"},
+                headers=headers,
+            )
+            assert r2.status_code == 201
+            bo = next_ball(ws_other)
+            assert bo["type"] == "ball" and bo["seq"] == 1 and bo["match_id"] == "other-match"
+            assert bo["data"]["event_type"] == "six"
+
+        # After sockets exit, rooms are cleaned up cleanly.
+        assert ws_manager.room_size("demo") == 0
+        assert ws_manager.room_size("other-match") == 0
+
+
+def test_ws_reconnect_replays_all_missed_balls_in_order() -> None:
+    fake_db = FakeDatabase(ping_ok=True)
+    app, _, _ = _make_sync_app(fake_db)
+
+    with TestClient(app) as client:
+        token = _login_sync(client)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # Initial connection receives balls 1 and 2, then disconnects.
+        with client.websocket_connect("/ws?matchId=demo&since=0") as ws1:
+            _recv_until_replay_complete(ws1)
+            for et in ("dot", "four"):
+                assert (
+                    client.post(
+                        "/api/matches/demo/simulate", json={"event_type": et}, headers=headers
+                    ).status_code
+                    == 201
+                )
+            seen = []
+            while len(seen) < 2:
+                msg = ws1.receive_json()
+                if msg["type"] == "ball":
+                    seen.append(msg["seq"])
+            assert seen == [1, 2]
+
+        # While disconnected, emit balls 3..7.
+        for _ in range(5):
+            assert (
+                client.post(
+                    "/api/matches/demo/simulate", json={"event_type": "run", "runs_batter": 1}, headers=headers
+                ).status_code
+                == 201
+            )
+
+        # Reconnect with since=2 -> MUST replay 3, 4, 5, 6, 7 strictly once in ascending order.
+        with client.websocket_connect("/ws?matchId=demo&since=2") as ws2:
+            frames = _recv_until_replay_complete(ws2)
+            assert frames[0]["type"] == "sync_start"
+            assert frames[0]["data"]["latest_seq"] == 7
+            replayed_balls = [f for f in frames if f["type"] == "ball"]
+            assert [b["seq"] for b in replayed_balls] == [3, 4, 5, 6, 7]
+            assert all(b["replayed"] is True for b in replayed_balls)
+            assert frames[-1]["type"] == "replay_complete"
+            assert frames[-1]["seq"] == 7
+
+
+def test_ws_heartbeat_ping_pong_keeps_connection_alive() -> None:
+    fake_db = FakeDatabase(ping_ok=True)
+    app, _, _ = _make_sync_app(fake_db)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws?matchId=demo&since=0") as ws:
+            _recv_until_replay_complete(ws)
+            saw_ping = False
+            for _ in range(5):
+                msg = ws.receive_json()
+                if msg["type"] == "ping":
+                    saw_ping = True
+                    ws.send_json({"type": "pong"})
+                    break
+            assert saw_ping is True
+
+
+async def test_register_first_buffer_during_replay_prevents_gaps_and_duplicates() -> None:
+    """Deterministic test of live broadcasts arriving WHILE a client is replaying."""
+
+    class RecordingWebSocket:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, Any]] = []
+            self.closed_code: int | None = None
+
+        async def send_json(self, data: dict[str, Any]) -> None:
+            self.sent.append(data)
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            self.closed_code = code
+
+    ws = RecordingWebSocket()
+    manager = ConnectionManager()
+    conn = await manager.register(ws, "demo")  # type: ignore[arg-type]
+    assert conn.mode == "replaying"
+
+    # Simulate DB replay query having returned balls [3, 4] for since=2.
+    for seq_val in (3, 4):
+        manager.enqueue_direct(
+            conn,
+            build_ws_event(
+                event_type="ball",
+                match_id="demo",
+                seq=seq_val,
+                replayed=True,
+                data={"seq": seq_val},
+            ),
+        )
+
+    # BEFORE flush_and_go_live, live broadcasts arrive (including duplicate seq=4 + new seq=5, 6!).
+    for seq_val in (4, 6, 5, 5):  # out-of-order + duplicate inside buffer!
+        await manager.broadcast(
+            "demo",
+            build_ws_event(
+                event_type="ball",
+                match_id="demo",
+                seq=seq_val,
+                replayed=False,
+                data={"seq": seq_val},
+            ),
+        )
+
+    # Flush buffer and switch to live mode.
+    final_seq = await manager.flush_and_go_live(
+        conn,
+        sent_ball_seqs={3, 4},
+        highest_sent_seq=4,
+        since=2,
+    )
+    assert final_seq == 6
+    assert conn.mode == "live"
+
+    # Next live ball goes straight to outbound queue.
+    await manager.broadcast(
+        "demo",
+        build_ws_event(
+            event_type="ball",
+            match_id="demo",
+            seq=7,
+            replayed=False,
+            data={"seq": 7},
+        ),
+    )
+
+    await manager.unregister(conn)
+
+    ball_frames = [m for m in ws.sent if m["type"] == "ball"]
+    assert [m["seq"] for m in ball_frames] == [3, 4, 5, 6, 7]
+    assert [m["replayed"] for m in ball_frames] == [True, True, False, False, False]
+    assert any(m["type"] == "replay_complete" and m["seq"] == 6 for m in ws.sent)
+
+
+async def test_slow_client_eviction_does_not_block_healthy_client() -> None:
+    class StalledWebSocket:
+        def __init__(self) -> None:
+            self.gate = asyncio.Event()
+            self.closed_code: int | None = None
+
+        async def send_json(self, data: dict[str, Any]) -> None:
+            await self.gate.wait()
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            self.closed_code = code
+            self.gate.set()
+
+    class FastWebSocket:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, Any]] = []
+
+        async def send_json(self, data: dict[str, Any]) -> None:
+            self.sent.append(data)
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            pass
+
+    manager = ConnectionManager(max_queue_size=3)
+    slow_ws = StalledWebSocket()
+    fast_ws = FastWebSocket()
+
+    slow_conn = await manager.register(slow_ws, "demo")  # type: ignore[arg-type]
+    fast_conn = await manager.register(fast_ws, "demo")  # type: ignore[arg-type]
+    await manager.flush_and_go_live(slow_conn, sent_ball_seqs=set(), highest_sent_seq=0)
+    await manager.flush_and_go_live(fast_conn, sent_ball_seqs=set(), highest_sent_seq=0)
+
+    # Burst more events than slow client's queue size.
+    for seq_val in range(1, 12):
+        await manager.broadcast(
+            "demo",
+            build_ws_event(
+                event_type="ball",
+                match_id="demo",
+                seq=seq_val,
+                data={"seq": seq_val},
+            ),
+        )
+        await asyncio.sleep(0)
+
+    await asyncio.sleep(0.05)
+    assert slow_conn.evicted is True
+    assert manager.room_size("demo") == 1  # only fast client remains
+
+    fast_seqs = [m["seq"] for m in fast_ws.sent if m["type"] == "ball"]
+    assert fast_seqs == list(range(1, 12))
+
+    await manager.close_all()

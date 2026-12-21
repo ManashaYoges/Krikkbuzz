@@ -14,6 +14,7 @@ from typing import Any
 from bson import ObjectId
 from fastapi import Depends
 import pytest
+from pymongo import DESCENDING, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from app.core.config import Settings
@@ -22,6 +23,10 @@ from app.core.security import get_current_user, require_admin
 from app.core.seed import seed_admin_user
 from app.main import create_app
 from app.models.auth import UserPublic
+from app.repositories.ball_repository import BallRepository
+from app.repositories.match_repository import MatchRepository
+from app.services.match_service import MatchService
+from app.ws.manager import ConnectionManager
 
 
 TEST_JWT_SECRET = "unit-test-secret-key-with-sufficient-entropy-123456"
@@ -34,14 +39,83 @@ class _InsertResult:
     inserted_id: Any
 
 
+@dataclass
+class _UpdateResult:
+    matched_count: int
+    modified_count: int
+
+
+def _matches_query(doc: dict[str, Any], query: dict[str, Any]) -> bool:
+    for key, condition in query.items():
+        value = doc.get(key)
+        if isinstance(condition, dict):
+            for op, expected in condition.items():
+                if op == "$gt":
+                    if value is None or not (value > expected):
+                        return False
+                elif op == "$gte":
+                    if value is None or not (value >= expected):
+                        return False
+                elif op == "$lt":
+                    if value is None or not (value < expected):
+                        return False
+                elif op == "$lte":
+                    if value is None or not (value <= expected):
+                        return False
+                else:
+                    raise NotImplementedError(f"Unsupported operator: {op}")
+        else:
+            if value != condition:
+                return False
+    return True
+
+
+def _apply_update(doc: dict[str, Any], update: dict[str, Any]) -> None:
+    if "$inc" in update:
+        for key, delta in update["$inc"].items():
+            doc[key] = doc.get(key, 0) + delta
+    if "$set" in update:
+        for key, val in update["$set"].items():
+            doc[key] = deepcopy(val)
+
+
+class FakeCursor:
+    """Minimal async cursor mimicking Motor's ``find().sort().limit().to_list()``."""
+
+    def __init__(self, docs: list[dict[str, Any]]) -> None:
+        self._docs = docs
+        self._sort_keys: list[tuple[str, int]] = []
+        self._limit: int | None = None
+
+    def sort(self, keys: list[tuple[str, int]]) -> FakeCursor:
+        self._sort_keys = list(keys)
+        return self
+
+    def limit(self, count: int) -> FakeCursor:
+        self._limit = count
+        return self
+
+    async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
+        results = list(self._docs)
+        for field_name, direction in reversed(self._sort_keys):
+            reverse = direction == DESCENDING
+            results.sort(key=lambda d: d.get(field_name), reverse=reverse)
+        cap = self._limit
+        if length is not None:
+            cap = length if cap is None else min(cap, length)
+        if cap is not None:
+            results = results[:cap]
+        return [deepcopy(doc) for doc in results]
+
+
 class FakeCollection:
-    """Minimal async MongoDB collection double supporting Phase 2 operations."""
+    """Minimal async MongoDB collection double supporting Phase 2 & 3 operations."""
 
     def __init__(self, name: str) -> None:
         self.name = name
         self._docs: list[dict[str, Any]] = []
         self.indexes: list[dict[str, Any]] = []
-        self._unique_fields: list[tuple[str, ...]] = []
+        self._unique_fields: list[tuple[str, ...]] = [("_id",)]
 
     async def create_index(self, keys: list[tuple[str, int]], **kwargs: Any) -> str:
         spec = {
@@ -58,9 +132,13 @@ class FakeCollection:
 
     async def find_one(self, query: dict[str, Any]) -> dict[str, Any] | None:
         for doc in self._docs:
-            if all(doc.get(k) == v for k, v in query.items()):
+            if _matches_query(doc, query):
                 return deepcopy(doc)
         return None
+
+    def find(self, query: dict[str, Any]) -> FakeCursor:
+        matched = [doc for doc in self._docs if _matches_query(doc, query)]
+        return FakeCursor(matched)
 
     async def insert_one(self, document: dict[str, Any]) -> _InsertResult:
         doc = deepcopy(document)
@@ -76,6 +154,27 @@ class FakeCollection:
 
         self._docs.append(doc)
         return _InsertResult(inserted_id=doc["_id"])
+
+    async def find_one_and_update(
+        self,
+        query: dict[str, Any],
+        update: dict[str, Any],
+        *,
+        return_document: Any = ReturnDocument.BEFORE,
+    ) -> dict[str, Any] | None:
+        for doc in self._docs:
+            if _matches_query(doc, query):
+                before = deepcopy(doc)
+                _apply_update(doc, update)
+                return deepcopy(doc) if return_document == ReturnDocument.AFTER else before
+        return None
+
+    async def update_one(self, query: dict[str, Any], update: dict[str, Any]) -> _UpdateResult:
+        for doc in self._docs:
+            if _matches_query(doc, query):
+                _apply_update(doc, update)
+                return _UpdateResult(matched_count=1, modified_count=1)
+        return _UpdateResult(matched_count=0, modified_count=0)
 
 
 class FakeDatabase:
@@ -146,9 +245,15 @@ def fake_db() -> FakeDatabase:
 @pytest.fixture
 async def app(test_settings: Settings, fake_db: FakeDatabase):
     db_manager = FakeDatabaseManager(fake_db)
-    application = create_app(settings_override=test_settings, db_manager_override=db_manager)
+    ws_manager = ConnectionManager()
+    application = create_app(
+        settings_override=test_settings,
+        db_manager_override=db_manager,
+        ws_manager_override=ws_manager,
+        start_simulator=False,
+    )
 
-    # Test-only routes to verify reusable auth/RBAC dependencies before Phase 3 routes exist
+    # Test-only routes to verify reusable auth/RBAC dependencies before Phase 4+ routes exist
     @application.get("/api/_test/me")
     async def test_me(current_user: UserPublic = Depends(get_current_user)):
         return current_user.model_dump()
@@ -160,5 +265,9 @@ async def app(test_settings: Settings, fake_db: FakeDatabase):
     await db_manager.connect()
     await ensure_indexes(fake_db)
     await seed_admin_user(fake_db, test_settings)
+    match_service = MatchService(MatchRepository(fake_db), BallRepository(fake_db), ws_manager=ws_manager)
+    await match_service.ensure_demo_match()
+    application.state.match_service = match_service
     yield application
+    await ws_manager.close_all()
     await db_manager.close()

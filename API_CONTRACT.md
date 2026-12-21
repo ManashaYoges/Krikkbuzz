@@ -450,6 +450,12 @@ Allows admins to inject a deterministic or random delivery immediately (useful f
 
 ---
 
+> **Phase 3 Implementation Notes:**
+> - `matches` responses also include `innings` (`1` or `2`), `scoreboard.runs_batter`, `scoreboard.extras_breakdown` (`wides`, `no_balls`, `byes`, `leg_byes`), and `scoreboard.delivery_attempt_in_over`.
+> - `balls` responses include `match_id`, `innings`, and `scoreboard_snapshot` (`runs`, `runs_batter`, `wickets`, `legal_balls`, `overs_display`, `run_rate`, `extras`, `current_over`).
+> - `POST /api/matches/{id}/simulate` uses `extra="forbid"` (rejecting unexpected fields such as `role` or `seq` with HTTP `422`) and includes `cycle_reset: bool` in the `201 Created` response.
+> - Supported `event_type` values match `DATABASE_SCHEMA.md`: `dot`, `run`, `four`, `six`, `wicket`, `wide`, `no_ball`, `bye`, `leg_bye` (penalty runs are not currently in the schema).
+
 ## Note on Competition Problem Statement Alignment
 
 Before implementing Phase 2/3/4 modules, if the official competition problem statement specifies any exact field aliases (e.g., `token` vs `access_token`, `message` vs `text`, or specific prediction market names), we will reconcile those field names in Pydantic schemas while keeping all 11 endpoint URLs and HTTP status codes identical.

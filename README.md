@@ -2,7 +2,7 @@
 
 Real-time cricket match centre with AI commentary, grounded match Q&A, over-based predictions, live leaderboard, and moderated fan chat.
 
-> **Status:** Phase 2 complete (Backend Core, MongoDB indexes, Argon2id + HS256 JWT Auth & RBAC). Phase 3+ modules are not yet implemented.
+> **Status:** Phase 3 complete (Backend Core, Auth/RBAC, Match Engine, Continuous Demo Simulator, REST APIs, and Zero-Gap WebSocket Replay). Phase 4+ modules (predictions, leaderboard, chat, AI commentary/Q&A, frontend UI) are not yet implemented.
 
 ## Stack
 
@@ -61,3 +61,41 @@ Krikbuzz/
 - **Node.js 20 LTS+** and `npm` (required for Phase 7 frontend)
 - **MongoDB** (MongoDB Atlas free M0 tier or Docker `mongo:7`)
 - **Google Gemini API key** (stored strictly in `backend/.env`)
+
+## Backend Startup & Testing
+
+### Configure environment
+Copy `backend/.env.example` to `backend/.env` and set `MONGODB_URI`, `MONGODB_DB_NAME`, and a strong random 32+ char `JWT_SECRET_KEY`. Optional: set `SEED_ADMIN_EMAIL` and `SEED_ADMIN_PASSWORD` to seed an initial admin account. Never commit `.env` files.
+
+### Start the backend (single worker)
+```powershell
+cd backend
+.\.venv\Scripts\uvicorn.exe app.main:app --host 0.0.0.0 --port 8000 --workers 1
+```
+On startup, the backend automatically:
+1. Connects to MongoDB via async Motor and verifies connectivity with `ping`.
+2. Ensures all 11 application indexes across the 6 collections.
+3. Seeds the optional admin account idempotently (if configured).
+4. Ensures the `demo` match exists (resuming and reconciling state without duplicating or resetting it).
+5. Starts the continuous `demo` match simulator (`SIMULATOR_ENABLED=true`, default `3.0s` interval).
+
+### Run tests
+```powershell
+cd backend
+
+# All tests (unit, FakeDatabase, WebSocket, and real MongoDB Atlas integration)
+.\.venv\Scripts\python.exe -m pytest -v
+
+# Unit & FakeDatabase tests only (skip live Atlas)
+.\.venv\Scripts\python.exe -m pytest -v -m "not atlas"
+
+# Real MongoDB Atlas integration tests only (uses isolated DB: krikbuzz_live_test_phase3)
+.\.venv\Scripts\python.exe -m pytest -v -m atlas
+```
+
+## Phase 3 Highlights
+
+- **Cricket scoring (`backend/app/services/cricket_rules.py`):** Tracks integer `legal_balls`, derives `overs_display` and `run_rate` from legal balls only, separates `runs_batter` from `extras` (`wides`, `no_balls`, `byes`, `leg_byes`), treats wides/no-balls as illegal and byes/leg-byes as legal, rotates strike and bowler after 6 legal balls, and validates contradictory delivery payloads. Penalty runs are not part of the current schema.
+- **Atomicity & recovery (`backend/app/services/match_service.py`):** Uses a per-match `asyncio.Lock`, atomic `matches.last_seq` `$inc` via `find_one_and_update`, compound unique index `(match_id, seq)` on `balls`, and startup `reconcile_match_state`. No MongoDB multi-document transactions are required (compatible with standalone MongoDB and Atlas).
+- **Demo simulator (`backend/app/services/simulator_service.py`):** Runs continuously on startup via the shared `MatchService.record_ball` path, advances innings (`1` ↔ `2`) and `cycle` (`1, 2, 3...`) on 20 overs or 10 wickets while keeping `seq` monotonically increasing, recovers from transient tick errors, and shuts down cleanly.
+- **Zero-gap WebSocket replay (`backend/app/ws/manager.py`, `backend/app/api/routes/ws.py`):** Implements register-first, buffer-during-replay, `seq` deduplication, strict ascending ordering, single-writer outbound queues, slow-client eviction, and heartbeat `ping`/`pong`.

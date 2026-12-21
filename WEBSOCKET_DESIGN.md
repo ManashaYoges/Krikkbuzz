@@ -11,7 +11,7 @@ Protocol: Native FastAPI WebSockets (JSON UTF-8 text frames)
 |---|---|---|---|
 | `matchId` | Yes | — | Target match identifier (e.g., `demo`). Closes with `1008` if missing or `4404` if match not found. |
 | `since` | No | `0` | Highest `seq` the client has already processed. Server replays every ball with `seq > since`. |
-| `token` | No | `null` | Optional JWT for identifying authenticated sockets. Public read-only access is allowed for the live feed, scoreboard, commentary, and leaderboard. |
+| `token` | No | `null` | Optional JWT for identifying authenticated sockets. Public read-only access is allowed when omitted; if a token is supplied and invalid/expired, the server closes with `1008`. |
 
 **Close Codes:**
 - `1000`: Normal closure

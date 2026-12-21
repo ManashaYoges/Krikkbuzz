@@ -9,11 +9,18 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes.auth import router as auth_router
 from app.api.routes.health import router as health_router
+from app.api.routes.matches import router as matches_router
+from app.api.routes.ws import router as ws_router
 from app.core.config import Settings, get_settings
 from app.core.database import DatabaseManager, create_db_manager, ensure_indexes
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.seed import seed_admin_user
+from app.repositories.ball_repository import BallRepository
+from app.repositories.match_repository import MatchRepository
+from app.services.match_service import MatchService
+from app.services.simulator_service import DemoSimulatorService
+from app.ws.manager import ConnectionManager
 
 logger = logging.getLogger(__name__)
 
@@ -21,37 +28,63 @@ logger = logging.getLogger(__name__)
 def create_app(
     settings_override: Settings | None = None,
     db_manager_override: DatabaseManager | None = None,
+    ws_manager_override: ConnectionManager | None = None,
+    start_simulator: bool | None = None,
 ) -> FastAPI:
     """Construct and configure the Krikbuzz Live FastAPI application."""
     settings = settings_override if settings_override is not None else get_settings()
     configure_logging(settings.LOG_LEVEL)
     db_manager = db_manager_override if db_manager_override is not None else create_db_manager(settings)
+    ws_manager = ws_manager_override if ws_manager_override is not None else ConnectionManager()
+    auto_simulate = settings.SIMULATOR_ENABLED if start_simulator is None else start_simulator
+
+    def _set_simulator_running(value: bool) -> None:
+        app.state.simulator_running = value
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("Starting %s in %s mode", settings.APP_NAME, settings.APP_ENV)
         db = await db_manager.connect()
+        match_service = MatchService(MatchRepository(db), BallRepository(db), ws_manager=ws_manager)
+        simulator = DemoSimulatorService(
+            match_service,
+            interval_seconds=settings.SIMULATOR_INTERVAL_SECONDS,
+            on_status_change=_set_simulator_running,
+        )
+        app.state.match_service = match_service
+        app.state.simulator = simulator
+
         if await db_manager.ping():
             await ensure_indexes(db)
             await seed_admin_user(db, settings)
+            await match_service.ensure_demo_match()
+            if auto_simulate:
+                await simulator.start()
         else:
             logger.warning(
-                "MongoDB unreachable during startup; index creation and admin seed were skipped."
+                "MongoDB unreachable during startup; index creation, admin seed, demo match, and simulator were skipped."
             )
-        yield
-        await db_manager.close()
-        logger.info("Shutdown complete for %s", settings.APP_NAME)
+        try:
+            yield
+        finally:
+            await simulator.stop()
+            await ws_manager.close_all()
+            await db_manager.close()
+            logger.info("Shutdown complete for %s", settings.APP_NAME)
 
     app = FastAPI(
         title="Krikbuzz Live API",
-        version="0.2.0",
-        description="Real-time cricket match centre backend (Phase 2: Core, MongoDB, Auth).",
+        version="0.3.0",
+        description="Real-time cricket match centre backend (Phase 3: Match Engine, Simulator & WS Replay).",
         lifespan=lifespan,
     )
 
     app.state.settings = settings
     app.state.db_manager = db_manager
+    app.state.ws_manager = ws_manager
     app.state.simulator_running = False
+    app.state.match_service = None
+    app.state.simulator = None
 
     app.add_middleware(
         CORSMiddleware,
@@ -63,9 +96,11 @@ def create_app(
 
     register_exception_handlers(app)
 
-    # Phase 2 routers
+    # Phase 2 & 3 routers
     app.include_router(health_router)
     app.include_router(auth_router)
+    app.include_router(matches_router)
+    app.include_router(ws_router)
 
     return app
 
