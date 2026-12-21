@@ -26,6 +26,10 @@ from fastapi import WebSocket
 
 logger = logging.getLogger(__name__)
 
+def _is_int_seq(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 MAX_OUTBOUND_QUEUE_SIZE = 250
 MAX_REPLAY_BATCH_SIZE = 500
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 25.0
@@ -154,6 +158,48 @@ class ConnectionManager:
             asyncio.create_task(self._evict_slow_client(conn))
             return False
 
+    async def enqueue_replay(
+        self,
+        conn: ClientConnection,
+        event: dict[str, Any],
+        *,
+        timeout_seconds: float = 5.0,
+    ) -> bool:
+        """Enqueue a historical replay frame with backpressure so large replays don't evict.
+
+        Only used while ``conn.mode == "replaying"`` and outside ``state_lock``, so live
+        broadcasters keep appending to ``conn.replay_buffer`` without blocking.
+        """
+        if conn.closed or conn.evicted:
+            return False
+        try:
+            await asyncio.wait_for(conn.outbound.put(event), timeout=timeout_seconds)
+            return True
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            conn.evicted = True
+            logger.warning(
+                "Evicting stalled WebSocket client during replay for match '%s'",
+                conn.match_id,
+            )
+            asyncio.create_task(self._evict_slow_client(conn))
+            return False
+
+    async def wait_for_outbound_drain(
+        self,
+        conn: ClientConnection,
+        *,
+        timeout_seconds: float = 5.0,
+    ) -> bool:
+        """Wait briefly for queued replay frames to drain before flushing the live buffer."""
+        deadline = time.monotonic() + timeout_seconds
+        while not conn.closed and not conn.evicted and not conn.outbound.empty():
+            if time.monotonic() >= deadline:
+                conn.evicted = True
+                asyncio.create_task(self._evict_slow_client(conn))
+                return False
+            await asyncio.sleep(0.005)
+        return not conn.closed and not conn.evicted
+
     async def _evict_slow_client(self, conn: ClientConnection) -> None:
         try:
             await conn.websocket.close(code=1011, reason="Slow consumer; reconnect with since=lastSeq")
@@ -183,7 +229,7 @@ class ConnectionManager:
                 {
                     int(ev["seq"])
                     for ev in conn.replay_buffer
-                    if ev.get("type") == "ball" and isinstance(ev.get("seq"), int)
+                    if ev.get("type") == "ball" and _is_int_seq(ev.get("seq"))
                 }
             )
             ball_iter_order = [s for s in buffered_ball_seqs if s not in seen_seqs and s > floor_seq]
@@ -191,7 +237,7 @@ class ConnectionManager:
             ordered_events: list[dict[str, Any]] = []
 
             for ev in conn.replay_buffer:
-                if ev.get("type") == "ball" and isinstance(ev.get("seq"), int):
+                if ev.get("type") == "ball" and _is_int_seq(ev.get("seq")):
                     seq_val = int(ev["seq"])
                     if seq_val in seen_seqs or seq_val <= floor_seq:
                         continue
@@ -207,7 +253,7 @@ class ConnectionManager:
                 ordered_events[pos] = pending_balls_by_seq[seq_val]
 
             for ev in ordered_events:
-                if ev.get("type") == "ball" and isinstance(ev.get("seq"), int):
+                if ev.get("type") == "ball" and _is_int_seq(ev.get("seq")):
                     seq_val = int(ev["seq"])
                     seen_seqs.add(seq_val)
                     floor_seq = max(floor_seq, seq_val)

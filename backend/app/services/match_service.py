@@ -15,6 +15,7 @@ from app.models.match import (
     BallPublic,
     BallSource,
     BallsListResponse,
+    CompletedInningsSummary,
     ExtrasBreakdown,
     MatchListResponse,
     MatchPublic,
@@ -28,6 +29,7 @@ from app.repositories.ball_repository import BallRepository
 from app.repositories.match_repository import MatchRepository
 from app.services.cricket_rules import (
     DEFAULT_MAX_OVERS,
+    NormalizedDelivery,
     apply_delivery_to_scoreboard,
     build_initial_scoreboard,
     build_scoreboard_snapshot,
@@ -57,6 +59,12 @@ def _match_doc_to_public(doc: dict[str, Any]) -> MatchPublic:
 
     cycle = int(doc.get("cycle", 1))
     innings = int(doc.get("innings", 1 if cycle % 2 == 1 else 2))
+    prev_raw = doc.get("previous_innings")
+    prev_summary = (
+        CompletedInningsSummary.model_validate(prev_raw)
+        if isinstance(prev_raw, dict)
+        else None
+    )
 
     return MatchPublic(
         id=str(doc["_id"]),
@@ -70,6 +78,7 @@ def _match_doc_to_public(doc: dict[str, Any]) -> MatchPublic:
         innings=innings,
         last_seq=int(doc.get("last_seq", 0)),
         scoreboard=Scoreboard.model_validate(sb_raw),
+        previous_innings=prev_summary,
         is_demo=bool(doc.get("is_demo", False)),
         updated_at=doc["updated_at"],
     )
@@ -156,6 +165,37 @@ class MatchService:
         reconciled = await self.reconcile_match_state(str(doc["_id"]))
         return _match_doc_to_public(reconciled if reconciled is not None else doc)
 
+    @staticmethod
+    def _build_completed_innings_summary(
+        *,
+        cycle: int,
+        innings: int,
+        teams: dict[str, Any],
+        scoreboard: dict[str, Any],
+        reason: str,
+        ended_at_seq: int,
+    ) -> dict[str, Any]:
+        runs = int(scoreboard["runs"])
+        extras = int(scoreboard.get("extras", 0))
+        return CompletedInningsSummary(
+            cycle=cycle,
+            innings=innings,
+            batting_team=teams["batting"],
+            bowling_team=teams["bowling"],
+            runs=runs,
+            runs_batter=int(scoreboard.get("runs_batter", max(0, runs - extras))),
+            wickets=int(scoreboard["wickets"]),
+            legal_balls=int(scoreboard["legal_balls"]),
+            overs_display=str(scoreboard["overs_display"]),
+            run_rate=float(scoreboard["run_rate"]),
+            extras=extras,
+            fours=int(scoreboard.get("fours", 0)),
+            sixes=int(scoreboard.get("sixes", 0)),
+            reason="all_out" if reason == "all_out" else "overs_completed",
+            ended_at_seq=ended_at_seq,
+            target_runs=(runs + 1) if innings == 1 else None,
+        ).model_dump(mode="json")
+
     async def reconcile_match_state(self, match_id: str) -> dict[str, Any] | None:
         """Recover match ``last_seq`` / ``scoreboard`` if a prior write halted mid-way."""
         async with self._lock_for(match_id):
@@ -169,41 +209,124 @@ class MatchService:
 
             latest_seq = int(latest_ball["seq"])
             match_seq = int(match_doc.get("last_seq", 0))
-            if latest_seq <= match_seq:
+            ball_cycle = int(latest_ball.get("cycle", match_doc.get("cycle", 1)))
+            match_cycle = int(match_doc.get("cycle", 1))
+            sb_doc = match_doc.get("scoreboard") or {}
+            snap_doc = latest_ball.get("scoreboard_snapshot") or {}
+
+            # Detect stale scoreboard even when last_seq already incremented before a crash
+            # between insert_ball and update_state.
+            scoreboard_drifted = (
+                match_cycle == ball_cycle
+                and (
+                    int(sb_doc.get("runs", 0)) != int(snap_doc.get("runs", 0))
+                    or int(sb_doc.get("wickets", 0)) != int(snap_doc.get("wickets", 0))
+                    or int(sb_doc.get("legal_balls", 0)) != int(snap_doc.get("legal_balls", 0))
+                    or int(sb_doc.get("extras", 0)) != int(snap_doc.get("extras", 0))
+                )
+            )
+            if latest_seq <= match_seq and not scoreboard_drifted:
                 return match_doc
 
             logger.warning(
-                "Reconciling match '%s' state from latest ball seq=%d (was last_seq=%d)",
+                "Reconciling match '%s' state from latest ball seq=%d (was last_seq=%d, drifted=%s)",
                 match_id,
                 latest_seq,
                 match_seq,
+                scoreboard_drifted,
             )
             teams = match_doc["teams"]
-            base_sb = build_initial_scoreboard(teams["batting"]["code"], teams["bowling"]["code"])
-            snap = latest_ball.get("scoreboard_snapshot") or {}
-            legal_balls = int(snap.get("legal_balls", 0))
-            base_sb["runs"] = int(snap.get("runs", 0))
-            base_sb["runs_batter"] = int(snap.get("runs_batter", base_sb["runs"] - int(snap.get("extras", 0))))
-            base_sb["extras"] = int(snap.get("extras", 0))
-            base_sb["wickets"] = int(snap.get("wickets", 0))
-            base_sb["legal_balls"] = legal_balls
-            base_sb["overs_display"] = str(snap.get("overs_display", "0.0"))
-            base_sb["run_rate"] = float(snap.get("run_rate", 0.0))
-            base_sb["current_over"] = (legal_balls // 6) + 1
-            base_sb["next_ball_in_over"] = (legal_balls % 6) + 1
-            base_sb["last_ball_summary"] = f"Resumed at seq {latest_seq}"
+            max_overs = int(match_doc.get("max_overs", DEFAULT_MAX_OVERS))
+            cycle = ball_cycle
+            innings = int(latest_ball.get("innings", match_doc.get("innings", 1 if cycle % 2 == 1 else 2)))
 
-            cycle = int(latest_ball.get("cycle", match_doc.get("cycle", 1)))
-            innings = int(latest_ball.get("innings", match_doc.get("innings", 1)))
+            # Match document teams reflect the currently active cycle; if the crash happened
+            # after rolling into a new cycle ball, infer swapped teams when cycle changed.
+            if (cycle - match_cycle) % 2 == 1:
+                teams = {
+                    "batting": dict(teams["bowling"]),
+                    "bowling": dict(teams["batting"]),
+                }
+
+            cycle_balls = await self._ball_repo.get_balls_for_cycle(match_id, cycle)
+            rebuilt_sb = build_initial_scoreboard(
+                str(teams["batting"]["code"]),
+                str(teams["bowling"]["code"]),
+            )
+            last_result = None
+            if cycle_balls:
+                for b in cycle_balls:
+                    delivery = NormalizedDelivery(
+                        event_type=b["event_type"],
+                        is_legal=bool(b["is_legal"]),
+                        runs_batter=int(b.get("runs_batter", 0)),
+                        runs_extra=int(b.get("runs_extra", 0)),
+                        runs_total=int(b.get("runs_total", 0)),
+                        extra_type=b.get("extra_type"),
+                        is_wicket=bool(b.get("is_wicket", False)),
+                        wicket_kind=b.get("wicket_kind"),
+                        batter=str(b.get("batter", rebuilt_sb["striker"])),
+                        bowler=str(b.get("bowler", rebuilt_sb["bowler"])),
+                        description=str(b.get("description", "")),
+                    )
+                    last_result = apply_delivery_to_scoreboard(
+                        scoreboard=rebuilt_sb,
+                        delivery=delivery,
+                        batting_code=str(teams["batting"]["code"]),
+                        bowling_code=str(teams["bowling"]["code"]),
+                        max_overs=max_overs,
+                    )
+                    rebuilt_sb = last_result.next_scoreboard
+            else:
+                snap = latest_ball.get("scoreboard_snapshot") or {}
+                legal_balls = int(snap.get("legal_balls", 0))
+                rebuilt_sb["runs"] = int(snap.get("runs", 0))
+                rebuilt_sb["runs_batter"] = int(snap.get("runs_batter", rebuilt_sb["runs"] - int(snap.get("extras", 0))))
+                rebuilt_sb["extras"] = int(snap.get("extras", 0))
+                rebuilt_sb["wickets"] = int(snap.get("wickets", 0))
+                rebuilt_sb["legal_balls"] = legal_balls
+                rebuilt_sb["overs_display"] = str(snap.get("overs_display", "0.0"))
+                rebuilt_sb["run_rate"] = float(snap.get("run_rate", 0.0))
+                rebuilt_sb["current_over"] = (legal_balls // 6) + 1
+                rebuilt_sb["next_ball_in_over"] = (legal_balls % 6) + 1
+                rebuilt_sb["last_ball_summary"] = f"Resumed at seq {latest_seq}"
+
+            next_status = str(match_doc.get("status", "live"))
+            prev_innings: Any = match_doc.get("previous_innings")
+            if last_result is not None and last_result.innings_completed:
+                if match_doc.get("is_demo", False):
+                    completed_summary = self._build_completed_innings_summary(
+                        cycle=cycle,
+                        innings=innings,
+                        teams=teams,
+                        scoreboard=rebuilt_sb,
+                        reason=last_result.completion_reason or "overs_completed",
+                        ended_at_seq=latest_seq,
+                    )
+                    prev_innings = completed_summary if innings == 1 else None
+                    cycle += 1
+                    innings = 2 if innings == 1 else 1
+                    teams = {
+                        "batting": dict(teams["bowling"]),
+                        "bowling": dict(teams["batting"]),
+                    }
+                    rebuilt_sb = build_initial_scoreboard(
+                        str(teams["batting"]["code"]),
+                        str(teams["bowling"]["code"]),
+                    )
+                else:
+                    next_status = "completed"
+
             updated = await self._match_repo.update_state(
                 match_id,
-                scoreboard=base_sb,
+                scoreboard=rebuilt_sb,
                 cycle=cycle,
                 innings=innings,
-                status=match_doc.get("status", "live"),
+                status=next_status,
                 teams=teams,
                 updated_at=datetime.now(timezone.utc),
                 last_seq=latest_seq,
+                previous_innings=prev_innings,
             )
             return updated
 
@@ -331,6 +454,15 @@ class MatchService:
             current_innings = int(match_doc.get("innings", 1 if current_cycle % 2 == 1 else 2))
 
             delivery = normalize_delivery_request(request, match_doc["scoreboard"], rng=rng)
+            # Compute scoring before allocating seq so pure logic errors never burn a sequence number.
+            app_result = apply_delivery_to_scoreboard(
+                scoreboard=match_doc["scoreboard"],
+                delivery=delivery,
+                batting_code=batting_code,
+                bowling_code=bowling_code,
+                max_overs=max_overs,
+            )
+
             updated_seq_doc = await self._match_repo.allocate_next_seq(match_id, now)
             if updated_seq_doc is None:
                 raise AppError(
@@ -339,14 +471,6 @@ class MatchService:
                     code="MATCH_NOT_FOUND",
                 )
             seq = int(updated_seq_doc["last_seq"])
-
-            app_result = apply_delivery_to_scoreboard(
-                scoreboard=match_doc["scoreboard"],
-                delivery=delivery,
-                batting_code=batting_code,
-                bowling_code=bowling_code,
-                max_overs=max_overs,
-            )
 
             ball_doc: dict[str, Any] = {
                 "match_id": match_id,
@@ -369,9 +493,21 @@ class MatchService:
             next_teams = teams
             next_status = "live"
             next_scoreboard = app_result.next_scoreboard
+            next_previous_innings: Any = match_doc.get("previous_innings")
 
             if app_result.innings_completed:
                 if match_doc.get("is_demo", False):
+                    completed_summary = self._build_completed_innings_summary(
+                        cycle=current_cycle,
+                        innings=current_innings,
+                        teams=teams,
+                        scoreboard=app_result.next_scoreboard,
+                        reason=app_result.completion_reason or "overs_completed",
+                        ended_at_seq=seq,
+                    )
+                    # Preserve the 1st innings summary throughout the 2nd innings;
+                    # clear it when a brand-new 1st innings (new match) begins.
+                    next_previous_innings = completed_summary if current_innings == 1 else None
                     next_cycle = current_cycle + 1
                     next_innings = 2 if current_innings == 1 else 1
                     next_teams = {
@@ -385,6 +521,7 @@ class MatchService:
                     cycle_reset_data = {
                         "previous_cycle": current_cycle,
                         "previous_innings": current_innings,
+                        "previous_innings_summary": completed_summary,
                         "reason": app_result.completion_reason,
                         "new_cycle": next_cycle,
                         "new_innings": next_innings,
@@ -412,25 +549,27 @@ class MatchService:
                 status=next_status,
                 teams=next_teams,
                 updated_at=now,
+                previous_innings=next_previous_innings,
             )
 
-        ball_public = _ball_doc_to_public(persisted_ball)
+            ball_public = _ball_doc_to_public(persisted_ball)
 
-        # Broadcast strictly AFTER persistence; WS errors must never abort ingestion.
-        if self._ws_manager is not None:
-            try:
-                await self._ws_manager.broadcast_ball(
-                    match_id,
-                    ball_public_to_ws_dict(ball_public),
-                    cycle_reset_data=cycle_reset_data,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "WebSocket broadcast failed for match '%s' seq=%d: %s",
-                    match_id,
-                    seq,
-                    type(exc).__name__,
-                )
+            # Broadcast strictly AFTER persistence and while holding the match lock
+            # (enqueue/buffer is non-blocking in-memory) so live clients receive seqs in order.
+            if self._ws_manager is not None:
+                try:
+                    await self._ws_manager.broadcast_ball(
+                        match_id,
+                        ball_public_to_ws_dict(ball_public),
+                        cycle_reset_data=cycle_reset_data,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "WebSocket broadcast failed for match '%s' seq=%d: %s",
+                        match_id,
+                        seq,
+                        type(exc).__name__,
+                    )
 
         return SimulateBallResponse(
             match_id=match_id,

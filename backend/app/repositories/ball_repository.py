@@ -53,6 +53,18 @@ class BallRepository:
         docs.reverse()
         return docs
 
+    async def get_balls_for_cycle(
+        self,
+        match_id: str,
+        cycle: int,
+    ) -> list[dict[str, Any]]:
+        """Return all persisted balls for a specific ``cycle`` sorted ascending by ``seq``."""
+        cursor = (
+            self._collection.find({"match_id": match_id, "cycle": cycle})
+            .sort([("seq", ASCENDING)])
+        )
+        return await cursor.to_list(length=1000)
+
     async def get_latest_ball(self, match_id: str) -> dict[str, Any] | None:
         """Return the highest-``seq`` persisted ball for a match, or ``None``."""
         docs = await self.get_latest_balls(match_id, limit=1)

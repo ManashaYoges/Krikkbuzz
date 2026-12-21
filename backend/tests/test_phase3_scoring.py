@@ -211,3 +211,54 @@ def test_contradictory_delivery_payloads_rejected() -> None:
     for payload in invalid_cases:
         with pytest.raises(ValidationError):
             SimulateBallRequest(**payload)
+
+
+def test_wide_extra_runs_rotate_strike_and_stumping_on_10th_wicket() -> None:
+    sb = build_initial_scoreboard("IND", "AUS")
+    striker_before, non_striker_before = sb["striker"], sb["non_striker"]
+
+    # Wide + 1 run run (runs_extra=2) rotates strike without advancing legal_balls
+    res, sb = _apply(sb, event_type="wide", runs_extra=2)
+    assert res.ball_fields["is_legal"] is False
+    assert sb["runs"] == 2 and sb["extras"] == 2 and sb["legal_balls"] == 0
+    assert sb["striker"] == non_striker_before
+    assert sb["non_striker"] == striker_before
+
+    # Simulate 9 wickets then a stumping off a wide -> all_out without legal ball increment
+    sb["wickets"] = 9
+    legal_before = sb["legal_balls"]
+    res, sb = _apply(sb, event_type="wide", runs_extra=1, is_wicket=True, wicket_kind="stumped")
+    assert res.ball_fields["is_legal"] is False
+    assert res.ball_fields["is_wicket"] is True
+    assert res.ball_fields["wicket_kind"] == "stumped"
+    assert res.innings_completed is True
+    assert res.completion_reason == "all_out"
+    assert sb["wickets"] == 10
+    assert sb["legal_balls"] == legal_before
+
+
+def test_no_ball_single_rotates_strike_and_overs_completed_at_120_balls() -> None:
+    sb = build_initial_scoreboard("IND", "AUS")
+    striker_before, non_striker_before = sb["striker"], sb["non_striker"]
+
+    # No-ball with 1 batter run: runs_total=2, crossed_runs=1 -> strike rotates
+    res, sb = _apply(sb, event_type="no_ball", runs_batter=1, runs_extra=1)
+    assert res.ball_fields["is_legal"] is False
+    assert res.ball_fields["runs_total"] == 2
+    assert sb["runs_batter"] == 1 and sb["extras"] == 1 and sb["legal_balls"] == 0
+    assert sb["striker"] == non_striker_before
+    assert sb["non_striker"] == striker_before
+
+    # Advance to 119 legal balls and bowl the 120th legal ball (dot)
+    sb["legal_balls"] = 119
+    sb["current_over"] = 20
+    sb["next_ball_in_over"] = 6
+    sb["delivery_attempt_in_over"] = 5
+    res, sb = _apply(sb, event_type="dot")
+    assert res.ball_fields["over"] == 20
+    assert res.ball_fields["ball_in_over"] == 6
+    assert res.ball_fields["over_ball_label"] == "19.6"
+    assert res.scoreboard_snapshot["legal_balls"] == 120
+    assert res.scoreboard_snapshot["overs_display"] == "20.0"
+    assert res.innings_completed is True
+    assert res.completion_reason == "overs_completed"

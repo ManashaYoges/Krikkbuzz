@@ -105,6 +105,129 @@ async def test_reconcile_match_state_recovers_after_mid_write_crash(fake_db: Fak
     assert recovered.last_seq == 2
     assert recovered.scoreboard.runs == 10
     assert recovered.scoreboard.legal_balls == 2
+    assert recovered.scoreboard.sixes == 1
+    assert recovered.scoreboard.fours == 1
+
+
+async def test_reconcile_match_state_recovers_stale_scoreboard_when_last_seq_matches(
+    fake_db: FakeDatabase,
+) -> None:
+    """Regression test: crash between insert_ball and update_state when last_seq already incremented."""
+    service = MatchService(MatchRepository(fake_db), BallRepository(fake_db))
+    await service.ensure_demo_match()
+    await service.record_ball("demo", SimulateBallRequest(event_type="four"))
+
+    # Simulate seq=2 allocated and ball inserted, but scoreboard stuck at seq=1 (4 runs).
+    await fake_db.matches.update_one({"_id": "demo"}, {"$set": {"last_seq": 2}})
+    await fake_db.balls.insert_one(
+        {
+            "match_id": "demo",
+            "seq": 2,
+            "cycle": 1,
+            "innings": 1,
+            "over": 1,
+            "ball_in_over": 2,
+            "delivery_attempt": 2,
+            "over_ball_label": "0.2",
+            "is_legal": True,
+            "event_type": "six",
+            "runs_batter": 6,
+            "runs_extra": 0,
+            "runs_total": 6,
+            "extra_type": None,
+            "is_wicket": False,
+            "wicket_kind": None,
+            "batter": "R. Sharma",
+            "bowler": "M. Starc",
+            "description": "Six",
+            "scoreboard_snapshot": {
+                "runs": 10,
+                "runs_batter": 10,
+                "wickets": 0,
+                "legal_balls": 2,
+                "overs_display": "0.2",
+                "run_rate": 30.0,
+                "extras": 0,
+                "current_over": 1,
+            },
+            "commentary": None,
+            "commentary_status": "pending",
+            "source": "simulator",
+            "created_at": (await service.get_match("demo")).updated_at,
+        }
+    )
+
+    recovered = await service.ensure_demo_match()
+    assert recovered.last_seq == 2
+    assert recovered.scoreboard.runs == 10
+    assert recovered.scoreboard.sixes == 1
+    assert recovered.scoreboard.fours == 1
+    assert recovered.scoreboard.legal_balls == 2
+
+
+async def test_reconcile_match_state_rolls_over_if_crash_after_final_innings_ball(
+    fake_db: FakeDatabase,
+) -> None:
+    service = MatchService(MatchRepository(fake_db), BallRepository(fake_db))
+    await service.ensure_demo_match()
+    await service.record_ball("demo", SimulateBallRequest(event_type="four"))
+    for _ in range(9):
+        await service.record_ball("demo", SimulateBallRequest(event_type="wicket"))
+
+    # Simulate crash after inserting 10th wicket ball (seq=11) before update_state ran.
+    await fake_db.balls.insert_one(
+        {
+            "match_id": "demo",
+            "seq": 11,
+            "cycle": 1,
+            "innings": 1,
+            "over": 2,
+            "ball_in_over": 5,
+            "delivery_attempt": 5,
+            "over_ball_label": "1.5 (W)",
+            "is_legal": True,
+            "event_type": "wicket",
+            "runs_batter": 0,
+            "runs_extra": 0,
+            "runs_total": 0,
+            "extra_type": None,
+            "is_wicket": True,
+            "wicket_kind": "bowled",
+            "batter": "M. Siraj",
+            "bowler": "J. Hazlewood",
+            "description": "Bowled!",
+            "scoreboard_snapshot": {
+                "runs": 4,
+                "runs_batter": 4,
+                "wickets": 10,
+                "legal_balls": 11,
+                "overs_display": "1.5",
+                "run_rate": 2.18,
+                "extras": 0,
+                "current_over": 2,
+            },
+            "commentary": None,
+            "commentary_status": "pending",
+            "source": "simulator",
+            "created_at": (await service.get_match("demo")).updated_at,
+        }
+    )
+
+    recovered = await service.ensure_demo_match()
+    assert recovered.last_seq == 11
+    assert recovered.cycle == 2
+    assert recovered.innings == 2
+    assert recovered.teams.batting.code == "AUS"
+    assert recovered.scoreboard.runs == 0
+    assert recovered.scoreboard.wickets == 0
+    assert recovered.scoreboard.legal_balls == 0
+    assert recovered.previous_innings is not None
+    assert recovered.previous_innings.runs == 4
+    assert recovered.previous_innings.fours == 1
+    assert recovered.previous_innings.wickets == 10
+    assert recovered.previous_innings.reason == "all_out"
+    assert recovered.previous_innings.ended_at_seq == 11
+    assert recovered.previous_innings.target_runs == 5
 
 
 async def test_concurrent_delivery_ingestion_produces_unique_monotonic_seqs(
@@ -132,18 +255,21 @@ async def test_innings_and_cycle_rollover_preserves_monotonic_seq(fake_db: FakeD
     service = MatchService(MatchRepository(fake_db), BallRepository(fake_db))
     await service.ensure_demo_match()
 
-    # Bowl 10 wickets to trigger innings 1 -> innings 2 rollover (cycle 1 -> cycle 2).
+    # Score a boundary and a wide before bowling 10 wickets to verify 1st-innings preservation.
+    await service.record_ball("demo", SimulateBallRequest(event_type="four"))
+    await service.record_ball("demo", SimulateBallRequest(event_type="wide", runs_extra=1))
     for i in range(9):
         resp = await service.record_ball("demo", SimulateBallRequest(event_type="wicket"))
         assert resp.cycle_reset is False
-        assert resp.ball.seq == i + 1
+        assert resp.ball.seq == i + 3
 
     tenth = await service.record_ball("demo", SimulateBallRequest(event_type="wicket"))
     assert tenth.cycle_reset is True
-    assert tenth.ball.seq == 10
+    assert tenth.ball.seq == 12
     assert tenth.ball.cycle == 1
     assert tenth.ball.innings == 1
     assert tenth.ball.scoreboard_snapshot.wickets == 10
+    assert tenth.ball.scoreboard_snapshot.runs == 5
 
     match_after = await service.get_match("demo")
     assert match_after.cycle == 2
@@ -153,14 +279,48 @@ async def test_innings_and_cycle_rollover_preserves_monotonic_seq(fake_db: FakeD
     assert match_after.scoreboard.runs == 0
     assert match_after.scoreboard.wickets == 0
     assert match_after.scoreboard.legal_balls == 0
-    assert match_after.last_seq == 10
+    assert match_after.scoreboard.extras == 0
+    assert match_after.scoreboard.fours == 0
+    assert match_after.last_seq == 12
 
-    # Next ball continues seq=11 inside cycle=2, innings=2.
-    eleventh = await service.record_ball("demo", SimulateBallRequest(event_type="six"))
-    assert eleventh.ball.seq == 11
-    assert eleventh.ball.cycle == 2
-    assert eleventh.ball.innings == 2
-    assert eleventh.ball.scoreboard_snapshot.runs == 6
+    # First-innings result is preserved on the match while 2nd innings runs!
+    assert match_after.previous_innings is not None
+    assert match_after.previous_innings.cycle == 1
+    assert match_after.previous_innings.innings == 1
+    assert match_after.previous_innings.batting_team.code == "IND"
+    assert match_after.previous_innings.runs == 5
+    assert match_after.previous_innings.runs_batter == 4
+    assert match_after.previous_innings.extras == 1
+    assert match_after.previous_innings.wickets == 10
+    assert match_after.previous_innings.fours == 1
+    assert match_after.previous_innings.target_runs == 6
+    assert match_after.previous_innings.ended_at_seq == 12
+    assert match_after.previous_innings.reason == "all_out"
+
+    # Next ball continues seq=13 inside cycle=2, innings=2.
+    thirteenth = await service.record_ball("demo", SimulateBallRequest(event_type="six"))
+    assert thirteenth.ball.seq == 13
+    assert thirteenth.ball.cycle == 2
+    assert thirteenth.ball.innings == 2
+    assert thirteenth.ball.scoreboard_snapshot.runs == 6
+
+    # Complete innings 2 via 10 wickets -> cycle 3, innings 1 starts fresh with seq=23.
+    for _ in range(10):
+        resp = await service.record_ball("demo", SimulateBallRequest(event_type="wicket"))
+    assert resp.cycle_reset is True
+    assert resp.ball.seq == 23
+    cycle_3 = await service.get_match("demo")
+    assert cycle_3.cycle == 3
+    assert cycle_3.innings == 1
+    assert cycle_3.teams.batting.code == "IND"
+    assert cycle_3.scoreboard.runs == 0
+    assert cycle_3.previous_innings is None
+    assert cycle_3.last_seq == 23
+
+    # Original cycle 1 balls remain intact in the balls collection.
+    c1_balls = await service.get_balls_since("demo", since=0, limit=50)
+    assert [b.seq for b in c1_balls.balls] == list(range(1, 24))
+    assert c1_balls.balls[11].cycle == 1 and c1_balls.balls[11].scoreboard_snapshot.runs == 5
 
 
 # --- Simulator Tests ---
@@ -359,3 +519,68 @@ async def test_simulate_endpoint_enforces_admin_rbac_and_validation(app) -> None
         assert ok_random.status_code == 201
         assert ok_random.json()["ball"]["seq"] == 1
         assert ok_random.json()["ball"]["source"] == "admin_manual"
+
+        # Admin request with NO JSON body at all -> 201
+        ok_no_body = await client.post("/api/matches/demo/simulate", headers=admin_headers)
+        assert ok_no_body.status_code == 201
+        assert ok_no_body.json()["ball"]["seq"] == 2
+
+
+async def test_rest_api_contract_required_fields(app) -> None:
+    """Confirm exact required API_CONTRACT.md response fields for Phase 3 endpoints."""
+    async with _client(app) as client:
+        # GET /api/health
+        h = (await client.get("/api/health")).json()
+        for key in ("status", "service", "database", "simulator", "timestamp"):
+            assert key in h
+        for key in ("enabled", "running", "match_id", "interval_seconds"):
+            assert key in h["simulator"]
+
+        # GET /api/matches
+        m_body = (await client.get("/api/matches")).json()
+        assert "matches" in m_body and len(m_body["matches"]) == 1
+        m = m_body["matches"][0]
+        for key in (
+            "id", "title", "format", "status", "venue", "max_overs",
+            "teams", "cycle", "innings", "last_seq", "scoreboard", "is_demo", "updated_at",
+        ):
+            assert key in m
+        for key in (
+            "runs", "runs_batter", "wickets", "legal_balls", "overs_display", "run_rate",
+            "extras", "extras_breakdown", "current_over", "next_ball_in_over",
+            "delivery_attempt_in_over", "fours", "sixes", "striker", "non_striker",
+            "bowler", "last_ball_summary",
+        ):
+            assert key in m["scoreboard"]
+
+        # POST /api/matches/demo/simulate
+        admin_token = await _login(client, TEST_ADMIN_EMAIL, TEST_ADMIN_PASSWORD)
+        sim_body = (
+            await client.post(
+                "/api/matches/demo/simulate",
+                json={"event_type": "six"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+        ).json()
+        for key in ("match_id", "ball", "cycle_reset"):
+            assert key in sim_body
+        for key in (
+            "seq", "cycle", "innings", "over", "ball_in_over", "delivery_attempt",
+            "over_ball_label", "is_legal", "event_type", "runs_batter", "runs_extra",
+            "runs_total", "extra_type", "is_wicket", "wicket_kind", "batter", "bowler",
+            "description", "scoreboard_snapshot", "commentary", "commentary_status",
+            "source", "created_at",
+        ):
+            assert key in sim_body["ball"]
+
+        # GET /api/matches/demo/balls?since=0 and since=<latest_seq>
+        b0 = (await client.get("/api/matches/demo/balls?since=0")).json()
+        for key in ("match_id", "since", "latest_seq", "has_more", "scoreboard", "balls"):
+            assert key in b0
+        assert len(b0["balls"]) == 1 and b0["has_more"] is False
+
+        b_latest = (await client.get("/api/matches/demo/balls?since=1")).json()
+        assert b_latest["since"] == 1
+        assert b_latest["latest_seq"] == 1
+        assert b_latest["balls"] == []
+        assert b_latest["has_more"] is False

@@ -39,6 +39,9 @@ def build_default_demo_match(now: datetime | None = None) -> dict[str, Any]:
     }
 
 
+_UNSET: Any = object()
+
+
 class MatchRepository:
     """Encapsulates atomic queries and updates against the ``matches`` collection."""
 
@@ -92,6 +95,7 @@ class MatchRepository:
         teams: dict[str, Any],
         updated_at: datetime,
         last_seq: int | None = None,
+        previous_innings: Any = _UNSET,
     ) -> dict[str, Any] | None:
         """Persist updated scoreboard, innings/cycle, and status for a match."""
         fields: dict[str, Any] = {
@@ -104,6 +108,8 @@ class MatchRepository:
         }
         if last_seq is not None:
             fields["last_seq"] = last_seq
+        if previous_innings is not _UNSET:
+            fields["previous_innings"] = previous_innings
         return await self._collection.find_one_and_update(
             {"_id": match_id},
             {"$set": fields},

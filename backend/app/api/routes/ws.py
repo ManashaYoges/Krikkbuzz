@@ -85,7 +85,7 @@ async def match_websocket(websocket: WebSocket) -> None:
             return
 
         latest_seq = int(match_doc.get("last_seq", 0))
-        ws_manager.enqueue_direct(
+        await ws_manager.enqueue_replay(
             conn,
             build_ws_event(
                 event_type="sync_start",
@@ -99,6 +99,7 @@ async def match_websocket(websocket: WebSocket) -> None:
                     "innings": int(match_doc.get("innings", 1)),
                     "teams": match_doc["teams"],
                     "scoreboard": build_scoreboard_snapshot(match_doc["scoreboard"]),
+                    "previous_innings": match_doc.get("previous_innings"),
                     "resync_required": resync_required,
                     "oldest_replayed_seq": oldest_seq,
                     "replayed_count": len(replay_balls),
@@ -107,7 +108,7 @@ async def match_websocket(websocket: WebSocket) -> None:
         )
 
         if resync_required:
-            ws_manager.enqueue_direct(
+            await ws_manager.enqueue_replay(
                 conn,
                 build_ws_event(
                     event_type="error",
@@ -123,6 +124,8 @@ async def match_websocket(websocket: WebSocket) -> None:
             )
 
         # Step 2: Enqueue missed persisted balls in ascending sequence order (deduped).
+        # Uses enqueue_replay with backpressure so catching up 251-500 balls never evicts
+        # a healthy client while live broadcasts continue buffering safely.
         sent_ball_seqs: set[int] = set()
         highest_sent_seq = since
         for ball in replay_balls:
@@ -131,7 +134,7 @@ async def match_websocket(websocket: WebSocket) -> None:
                 continue
             sent_ball_seqs.add(ball_seq)
             highest_sent_seq = max(highest_sent_seq, ball_seq)
-            ws_manager.enqueue_direct(
+            ok = await ws_manager.enqueue_replay(
                 conn,
                 build_ws_event(
                     event_type="ball",
@@ -141,6 +144,12 @@ async def match_websocket(websocket: WebSocket) -> None:
                     data=ball,
                 ),
             )
+            if not ok:
+                return
+
+        # Drain queued historical frames before flushing replay_buffer into outbound.
+        if not await ws_manager.wait_for_outbound_drain(conn):
+            return
 
         # Step 3: Flush buffered live deliveries (deduplicated) and switch to live mode.
         await ws_manager.flush_and_go_live(

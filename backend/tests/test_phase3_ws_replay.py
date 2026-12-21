@@ -359,3 +359,214 @@ async def test_slow_client_eviction_does_not_block_healthy_client() -> None:
     assert fast_seqs == list(range(1, 12))
 
     await manager.close_all()
+
+
+def test_ws_exact_reconnect_race_condition_scenario() -> None:
+    """End-to-end /ws test of the mandatory 8-step reconnect + live-replay race condition.
+
+    1. Seed deliveries 1..12.
+    2. Connect with since=10, receive 11..15 in ascending order.
+    3. Disconnect after seq=15.
+    4. Generate deliveries 16..20 while disconnected.
+    5. Reconnect with since=15 while injecting deliveries 21..23 DURING historical replay.
+    6. Verify 16..20 replay first (replayed=True), then 21..23 (replayed=False), then replay_complete.
+    7. Verify zero gaps, zero duplicates, all type='ball' with integer seq.
+    8. Verify live ball 24 arrives immediately afterward.
+    """
+    fake_db = FakeDatabase(ping_ok=True)
+    app, _, _ = _make_sync_app(fake_db)
+
+    with TestClient(app) as client:
+        token = _login_sync(client)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # Seed seq 1..12 before connecting.
+        for _ in range(12):
+            assert (
+                client.post(
+                    "/api/matches/demo/simulate",
+                    json={"event_type": "run", "runs_batter": 1},
+                    headers=headers,
+                ).status_code
+                == 201
+            )
+
+        # 1-3: Connect with since=10, confirm ascending 11..15, then disconnect after 15.
+        with client.websocket_connect("/ws?matchId=demo&since=10") as ws1:
+            initial_frames = _recv_until_replay_complete(ws1)
+            replayed_init = [f for f in initial_frames if f["type"] == "ball"]
+            assert [f["seq"] for f in replayed_init] == [11, 12]
+            assert all(f["replayed"] is True for f in replayed_init)
+
+            for _ in range(3):
+                assert (
+                    client.post(
+                        "/api/matches/demo/simulate",
+                        json={"event_type": "dot"},
+                        headers=headers,
+                    ).status_code
+                    == 201
+                )
+
+            live_seen: list[int] = []
+            while len(live_seen) < 3:
+                frame = ws1.receive_json()
+                if frame["type"] == "ping":
+                    ws1.send_json({"type": "pong"})
+                    continue
+                assert frame["type"] == "ball"
+                assert type(frame["seq"]) is int
+                live_seen.append(frame["seq"])
+            assert live_seen == [13, 14, 15]
+
+        # 4: While disconnected, generate deliveries 16..20.
+        for _ in range(5):
+            assert (
+                client.post(
+                    "/api/matches/demo/simulate",
+                    json={"event_type": "four"},
+                    headers=headers,
+                ).status_code
+                == 201
+            )
+
+        # 5: Hook get_replay_balls to generate balls 21..23 RIGHT AFTER the DB snapshot returns
+        #    (while the reconnecting socket is already registered in 'replaying' mode!).
+        match_service: MatchService = app.state.match_service
+        original_get_replay_balls = match_service.get_replay_balls
+        race_injected = False
+
+        async def racing_get_replay_balls(match_id: str, *, since: int = 0, max_batch: int = 500):
+            nonlocal race_injected
+            result = await original_get_replay_balls(match_id, since=since, max_batch=max_batch)
+            if not race_injected and match_id == "demo" and since == 15:
+                race_injected = True
+                for et in ("six", "wide", "dot"):
+                    await match_service.record_ball(
+                        match_id,
+                        SimulateBallRequest(event_type=et),
+                        source="simulator",
+                    )
+            return result
+
+        match_service.get_replay_balls = racing_get_replay_balls  # type: ignore[method-assign]
+        try:
+            with client.websocket_connect("/ws?matchId=demo&since=15") as ws2:
+                frames = _recv_until_replay_complete(ws2)
+                assert race_injected is True
+                assert frames[0]["type"] == "sync_start"
+                assert frames[0]["data"]["latest_seq"] == 20
+
+                balls = [f for f in frames if f["type"] == "ball"]
+                assert all(type(b["seq"]) is int for b in balls)
+                assert [b["seq"] for b in balls] == [16, 17, 18, 19, 20, 21, 22, 23]
+
+                # Historical replay MUST precede buffered live deliveries.
+                assert [b["replayed"] for b in balls] == [
+                    True, True, True, True, True,
+                    False, False, False,
+                ]
+                assert frames[-1]["type"] == "replay_complete"
+                assert frames[-1]["seq"] == 23
+
+                # Next live ball (24) arrives smoothly with replayed=False.
+                assert (
+                    client.post(
+                        "/api/matches/demo/simulate",
+                        json={"event_type": "leg_bye", "runs_extra": 1},
+                        headers=headers,
+                    ).status_code
+                    == 201
+                )
+                while True:
+                    nxt = ws2.receive_json()
+                    if nxt["type"] == "ping":
+                        ws2.send_json({"type": "pong"})
+                        continue
+                    assert nxt["type"] == "ball"
+                    assert nxt["seq"] == 24
+                    assert nxt["replayed"] is False
+                    break
+        finally:
+            match_service.get_replay_balls = original_get_replay_balls  # type: ignore[method-assign]
+
+
+def test_ws_large_replay_between_251_and_500_balls_does_not_evict_client() -> None:
+    """Regression test: catching up 320 balls must succeed without queue-overflow eviction."""
+    fake_db = FakeDatabase(ping_ok=True)
+    app, _, _ = _make_sync_app(fake_db)
+
+    with TestClient(app) as client:
+        match_service: MatchService = app.state.match_service
+
+        async def _seed_320() -> None:
+            for _ in range(320):
+                await match_service.record_ball(
+                    "demo",
+                    SimulateBallRequest(event_type="dot"),
+                    source="simulator",
+                )
+
+        # Run inside the app's running loop via a one-off endpoint or TestClient portal.
+        assert client.portal is not None
+        client.portal.call(_seed_320)
+
+        with client.websocket_connect("/ws?matchId=demo&since=0") as ws:
+            frames = _recv_until_replay_complete(ws)
+            balls = [f for f in frames if f["type"] == "ball"]
+            assert [b["seq"] for b in balls] == list(range(1, 321))
+            assert all(b["replayed"] is True for b in balls)
+            assert frames[-1]["type"] == "replay_complete"
+            assert frames[-1]["seq"] == 320
+
+
+def test_ws_cycle_reset_event_includes_first_innings_summary() -> None:
+    """Verify match_cycle_reset carries previous_innings_summary on innings 1 -> 2 rollover."""
+    fake_db = FakeDatabase(ping_ok=True)
+    app, _, _ = _make_sync_app(fake_db)
+
+    with TestClient(app) as client:
+        token = _login_sync(client)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        with client.websocket_connect("/ws?matchId=demo&since=0") as ws:
+            _recv_until_replay_complete(ws)
+            assert (
+                client.post(
+                    "/api/matches/demo/simulate",
+                    json={"event_type": "six"},
+                    headers=headers,
+                ).status_code
+                == 201
+            )
+            for _ in range(10):
+                assert (
+                    client.post(
+                        "/api/matches/demo/simulate",
+                        json={"event_type": "wicket"},
+                        headers=headers,
+                    ).status_code
+                    == 201
+                )
+
+            reset_frame = None
+            seen_seqs: list[int] = []
+            while reset_frame is None:
+                frame = ws.receive_json()
+                if frame["type"] == "ping":
+                    continue
+                if frame["type"] == "ball":
+                    seen_seqs.append(frame["seq"])
+                elif frame["type"] == "match_cycle_reset":
+                    reset_frame = frame
+
+            assert seen_seqs == list(range(1, 12))
+            assert reset_frame["seq"] == 11
+            summary = reset_frame["data"]["previous_innings_summary"]
+            assert summary["cycle"] == 1
+            assert summary["innings"] == 1
+            assert summary["runs"] == 6
+            assert summary["sixes"] == 1
+            assert summary["wickets"] == 10
+            assert summary["target_runs"] == 7
+            assert summary["ended_at_seq"] == 11

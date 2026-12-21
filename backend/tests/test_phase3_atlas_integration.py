@@ -12,8 +12,9 @@ from datetime import datetime, timezone
 import pytest
 from pymongo.errors import DuplicateKeyError
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.database import DatabaseManager, ensure_indexes
+from app.main import create_app
 from app.models.match import SimulateBallRequest
 from app.repositories.ball_repository import BallRepository
 from app.repositories.match_repository import MatchRepository
@@ -143,3 +144,69 @@ async def test_atlas_atomic_persistence_scoring_and_replay_queries(atlas_db) -> 
     assert resumed.last_seq == 6
     assert resumed.scoreboard.runs == 15
     assert len((await service.list_matches()).matches) == 1
+
+
+async def test_atlas_backend_restart_resumes_simulator_without_duplicates(atlas_db) -> None:
+    """Stop & restart full FastAPI lifespan against isolated Atlas DB and verify continuity."""
+    base_settings = get_settings()
+    iso_settings = Settings(
+        APP_ENV="test",
+        MONGODB_URI=base_settings.MONGODB_URI,
+        MONGODB_DB_NAME=ISOLATED_TEST_DB,
+        JWT_SECRET_KEY=base_settings.JWT_SECRET_KEY,
+        SIMULATOR_ENABLED=True,
+        SIMULATOR_INTERVAL_SECONDS=0.15,
+        LOG_LEVEL="WARNING",
+    )
+
+    # First server run
+    app1 = create_app(settings_override=iso_settings, start_simulator=True)
+    async with app1.router.lifespan_context(app1):
+        for _ in range(40):
+            m = await app1.state.match_service.get_match("demo")
+            if m.last_seq >= 4:
+                break
+            await asyncio.sleep(0.1)
+    # Wait briefly to ensure shutdown stopped everything cleanly
+    matches_after_stop = await atlas_db.matches.find({}).to_list(length=10)
+    assert len(matches_after_stop) == 1
+    balls_after_stop = await atlas_db.balls.find({"match_id": "demo"}).sort("seq", 1).to_list(length=500)
+    max_seq_before = balls_after_stop[-1]["seq"]
+    assert [b["seq"] for b in balls_after_stop] == list(range(1, max_seq_before + 1))
+
+    # Second server run (simulated restart)
+    app2 = create_app(settings_override=iso_settings, start_simulator=True)
+    async with app2.router.lifespan_context(app2):
+        for _ in range(40):
+            m = await app2.state.match_service.get_match("demo")
+            if m.last_seq >= max_seq_before + 3:
+                break
+            await asyncio.sleep(0.1)
+
+    matches_after_restart = await atlas_db.matches.find({}).to_list(length=10)
+    assert len(matches_after_restart) == 1
+    match_doc = matches_after_restart[0]
+
+    balls_after_restart = await atlas_db.balls.find({"match_id": "demo"}).sort("seq", 1).to_list(length=500)
+    seqs = [b["seq"] for b in balls_after_restart]
+    assert seqs[-1] >= max_seq_before + 3
+    assert seqs == list(range(1, len(balls_after_restart) + 1))
+    assert match_doc["last_seq"] == seqs[-1]
+
+    # Verify scoreboard matches persisted deliveries for the active cycle
+    active_cycle = match_doc["cycle"]
+    cycle_balls = [b for b in balls_after_restart if b["cycle"] == active_cycle]
+    sb = match_doc["scoreboard"]
+    expected_runs = sum(b["runs_total"] for b in cycle_balls)
+    expected_batter = sum(b["runs_batter"] for b in cycle_balls)
+    expected_extras = sum(b["runs_extra"] for b in cycle_balls)
+    expected_wickets = sum(1 for b in cycle_balls if b["is_wicket"])
+    expected_legal = sum(1 for b in cycle_balls if b["is_legal"])
+    expected_rr = round((expected_runs * 6) / expected_legal, 2) if expected_legal > 0 else 0.0
+    assert sb["runs"] == expected_runs
+    assert sb["runs_batter"] == expected_batter
+    assert sb["extras"] == expected_extras
+    assert sb["wickets"] == expected_wickets
+    assert sb["legal_balls"] == expected_legal
+    assert sb["overs_display"] == f"{expected_legal // 6}.{expected_legal % 6}"
+    assert sb["run_rate"] == expected_rr

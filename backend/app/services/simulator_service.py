@@ -41,6 +41,7 @@ class DemoSimulatorService:
 
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+        self._tick_active = False
         self.running = False
         self.consecutive_errors = 0
 
@@ -63,16 +64,25 @@ class DemoSimulatorService:
         )
 
     async def stop(self) -> None:
-        """Request graceful stop and await task completion cleanly."""
+        """Request graceful stop and await task completion without tearing mid-tick writes."""
         self._stop_event.set()
         task = self._task
         self._task = None
         if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+            # Allow an in-flight DB persistence tick to finish cleanly before cancelling sleep.
+            if self._tick_active:
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
+                except asyncio.CancelledError:
+                    pass
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         self._set_running(False)
         logger.info("Demo simulator stopped for match '%s'", self.match_id)
 
@@ -89,8 +99,14 @@ class DemoSimulatorService:
         try:
             while not self._stop_event.is_set():
                 try:
-                    await self.tick()
+                    self._tick_active = True
+                    try:
+                        await self.tick()
+                    finally:
+                        self._tick_active = False
                     self.consecutive_errors = 0
+                    if self._stop_event.is_set():
+                        break
                     await self._sleep_fn(self.interval_seconds)
                 except asyncio.CancelledError:
                     raise
@@ -102,8 +118,11 @@ class DemoSimulatorService:
                         self.consecutive_errors,
                         type(exc).__name__,
                     )
+                    if self._stop_event.is_set():
+                        break
                     await self._sleep_fn(self._error_backoff_seconds)
         except asyncio.CancelledError:
             raise
         finally:
+            self._tick_active = False
             self._set_running(False)

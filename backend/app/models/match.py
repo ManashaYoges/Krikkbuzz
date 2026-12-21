@@ -96,6 +96,27 @@ class ScoreboardSnapshot(BaseModel):
     current_over: int
 
 
+class CompletedInningsSummary(BaseModel):
+    """Preserved summary of a completed innings (e.g., 1st innings during 2nd innings)."""
+
+    cycle: int
+    innings: int
+    batting_team: TeamInfo
+    bowling_team: TeamInfo
+    runs: int
+    runs_batter: int
+    wickets: int
+    legal_balls: int
+    overs_display: str
+    run_rate: float
+    extras: int
+    fours: int
+    sixes: int
+    reason: Literal["all_out", "overs_completed"]
+    ended_at_seq: int
+    target_runs: int | None = None
+
+
 class MatchPublic(BaseModel):
     """Public match representation returned by GET /api/matches."""
 
@@ -110,6 +131,7 @@ class MatchPublic(BaseModel):
     innings: int
     last_seq: int
     scoreboard: Scoreboard
+    previous_innings: CompletedInningsSummary | None = None
     is_demo: bool
     updated_at: datetime
 
