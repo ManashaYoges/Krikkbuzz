@@ -157,12 +157,14 @@ class MatchService:
         ws_manager: ConnectionManager | None = None,
         client: Any = None,
         prediction_service: Any = None,
+        on_ball_persisted: Any = None,
     ) -> None:
         self._match_repo = match_repo
         self._ball_repo = ball_repo
         self._ws_manager = ws_manager
         self._client = client if client is not None else self._infer_client(match_repo)
         self._prediction_service = prediction_service
+        self._on_ball_persisted = on_ball_persisted
         self._transactions_supported: bool | None = None
         self._match_locks: dict[str, asyncio.Lock] = {}
 
@@ -805,6 +807,19 @@ class MatchService:
                     )
                 if settlement_summary is not None and self._prediction_service is not None:
                     await self._prediction_service.broadcast_settlement(match_id, settlement_summary)
+
+        # Schedule async AI commentary strictly AFTER DB commit, WS broadcast,
+        # and releasing the per-match delivery lock (non-blocking enqueue).
+        if self._on_ball_persisted is not None:
+            try:
+                self._on_ball_persisted(match_id, ball_public.seq)
+            except Exception as exc:
+                logger.warning(
+                    "Post-commit commentary enqueue failed for match '%s' seq=%d: %s",
+                    match_id,
+                    ball_public.seq,
+                    type(exc).__name__,
+                )
 
         return SimulateBallResponse(
             match_id=match_id,

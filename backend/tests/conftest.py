@@ -22,6 +22,7 @@ from app.core.database import DatabaseManager, ensure_indexes
 from app.core.security import get_current_user, require_admin
 from app.core.seed import seed_admin_user
 from app.main import create_app
+from app.models.ai import AskModelOutput
 from app.models.auth import UserPublic
 from app.models.chat import ModerationDecision
 from app.repositories.ball_repository import BallRepository
@@ -29,7 +30,9 @@ from app.repositories.chat_repository import ChatRepository
 from app.repositories.leaderboard_repository import LeaderboardRepository
 from app.repositories.match_repository import MatchRepository
 from app.repositories.prediction_repository import PredictionRepository
+from app.services.ask_service import AskService
 from app.services.chat_service import ChatService
+from app.services.commentary_worker import CommentaryWorker
 from app.services.match_service import MatchService
 from app.services.prediction_service import PredictionService
 from app.ws.manager import ConnectionManager
@@ -67,6 +70,9 @@ def _matches_query(doc: dict[str, Any], query: dict[str, Any]) -> bool:
                         return False
                 elif op == "$lte":
                     if value is None or not (value <= expected):
+                        return False
+                elif op == "$in":
+                    if value not in expected:
                         return False
                 else:
                     raise NotImplementedError(f"Unsupported operator: {op}")
@@ -401,12 +407,39 @@ async def app(test_settings: Settings, fake_db: FakeDatabase):
         match_service=match_service,
         client=fake_db.client,
     )
+    class _MockCommentaryProvider:
+        provider_name = "mock_gemini"
+
+        async def generate_commentary(self, delivery_facts, *, recent_lines=None) -> str:
+            return f"{delivery_facts['batter']} faces {delivery_facts['bowler']} — {delivery_facts['event_type']}."
+
+    class _MockAskProvider:
+        model_name = "mock-gemini-2.5-flash"
+
+        async def answer_question(self, question: str, match_context: dict) -> AskModelOutput:
+            ci = match_context["current_innings"]
+            return AskModelOutput(
+                supported=True,
+                answer=f"The current team has scored {ci['runs']} runs for {ci['wickets']} wickets.",
+                cited_seqs=[match_context["grounded_on_seq"]] if match_context["grounded_on_seq"] else [],
+            )
+
+    commentary_worker = CommentaryWorker(
+        ball_repo,
+        _MockCommentaryProvider(),
+        ws_manager=ws_manager,
+    )
+    ask_service = AskService(match_repo, ball_repo, _MockAskProvider())
+
     await match_service.ensure_demo_match()
     await prediction_service.reconcile_pending_predictions("demo")
+    application.state.ball_repo = ball_repo
     application.state.match_service = match_service
     application.state.prediction_service = prediction_service
     application.state.moderation_service = moderation_service
     application.state.chat_service = chat_service
+    application.state.commentary_worker = commentary_worker
+    application.state.ask_service = ask_service
     yield application
     await ws_manager.close_all()
     await db_manager.close()

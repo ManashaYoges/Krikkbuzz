@@ -81,6 +81,10 @@ async def ensure_indexes(db: Any) -> None:
         [("match_id", ASCENDING), ("created_at", DESCENDING)],
         name="idx_balls_match_created",
     )
+    await db.balls.create_index(
+        [("match_id", ASCENDING), ("commentary_status", ASCENDING), ("seq", ASCENDING)],
+        name="idx_balls_match_commentary_status",
+    )
 
     # predictions
     await db.predictions.create_index(

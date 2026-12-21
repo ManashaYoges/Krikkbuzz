@@ -20,7 +20,7 @@ BallEventType = Literal[
     "leg_bye",
 ]
 ExtraType = Literal["wide", "no_ball", "bye", "leg_bye"]
-CommentaryStatus = Literal["pending", "ready", "fallback"]
+CommentaryStatus = Literal["pending", "generated", "failed", "ready", "fallback"]
 BallSource = Literal["simulator", "admin_manual"]
 WSEventType = Literal[
     "sync_start",
@@ -168,6 +168,7 @@ class BallPublic(BaseModel):
     commentary: str | None = None
     commentary_status: CommentaryStatus = "pending"
     commentary_source: str | None = None
+    commentary_generated_at: datetime | None = None
     source: BallSource = "simulator"
     created_at: datetime
 

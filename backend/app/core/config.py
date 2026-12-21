@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     GEMINI_TIMEOUT_SECONDS: float = Field(default=8.0, gt=0)
     MODERATION_TIMEOUT_SECONDS: float = Field(default=4.0, gt=0)
     MODERATION_FAIL_CLOSED: bool = True
+    COMMENTARY_ENABLED: bool = True
+    COMMENTARY_QUEUE_MAXSIZE: int = Field(default=200, ge=1, le=2000)
 
     # Demo Match Simulator (used in Phase 3)
     SIMULATOR_ENABLED: bool = True

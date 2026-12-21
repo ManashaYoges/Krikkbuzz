@@ -2,7 +2,7 @@
 
 Real-time cricket match centre with AI commentary, grounded match Q&A, over-based predictions, live leaderboard, and moderated fan chat.
 
-> **Status:** Phase 5 complete (Backend Core, Auth/RBAC, Match Engine with ACID Transactions, Continuous Demo Simulator, Zero-Gap WebSocket Replay, Predictions & Cumulative Leaderboard, Live Chat with Atomic Rate Limiting & Fail-Closed Gemini AI Moderation). Phase 6+ modules (AI commentary/Q&A, frontend UI) are not yet implemented.
+> **Status:** Phase 6 complete (Backend Core, Auth/RBAC, Match Engine with ACID Transactions, Continuous Demo Simulator, Zero-Gap WebSocket Replay, Predictions & Cumulative Leaderboard, Live Chat with Atomic Rate Limiting & AI Moderation, Non-Blocking AI Commentary, and Grounded Ask the Match). Phase 7 (React + Vite frontend) is not yet implemented.
 
 ## Stack
 
@@ -111,3 +111,9 @@ cd backend
 - **Live match chat (`POST /api/matches/{id}/chat`):** Authenticated `fan` and `admin` users can send trimmed non-empty messages (`1..300` chars). Persisted strictly after moderation and broadcast only to clients watching that specific match (`chat_message` WS event).
 - **Fail-closed Gemini AI moderation (`backend/app/services/moderation_service.py`):** Uses `google-genai` async client with `GEMINI_MODEL` (default `gemini-2.5-flash`), structured JSON output (`ModerationDecision`), and XML-delimited untrusted text wrapping to defend against prompt injection. Missing `GEMINI_API_KEY`, timeouts, API/quota errors, or malformed JSON fail closed with HTTP `503` (never silently allow). Blocked messages return HTTP `422` and are never stored or broadcast.
 - **Atomic rate limiting:** Maximum **5 accepted messages per user per match** in any rolling **10-second window** (HTTP `429` + `Retry-After` header). Enforced before calling Gemini and committed atomically inside a MongoDB ACID transaction using `chat_rate_limits` alongside `chat_messages`.
+
+## Phase 6 Highlights
+
+- **Non-blocking AI commentary (`backend/app/services/commentary_worker.py`):** Runs in a bounded background `asyncio.Queue` task triggered strictly after DB commit, WS `ball` broadcast, and lock release. Persists `generated`/`failed` conditionally on `balls` (`commentary_status`), prevents duplicate generation, recovers `pending` balls on startup, emits `commentary_update` after persistence, and exposes bounded `GET /api/matches/{id}/commentary`.
+- **Grounded Ask the Match (`POST /api/matches/{id}/ask`):** Requires JWT (`fan` or `admin`). Computes exact statistics (runs, wickets, overs, run rate, extras, fours/sixes, batter/bowler stats, last over, previous innings summary) in Python from MongoDB, wraps untrusted questions safely, strips hallucinated citations, refuses unsupported questions (`supported: false`), and returns HTTP `503` if Gemini is unavailable.
+- **Gemini configuration:** Add `GEMINI_API_KEY=your_actual_key` to `backend/.env` (never commit `.env`). Optional settings: `GEMINI_MODEL` (`gemini-2.5-flash`), `GEMINI_TIMEOUT_SECONDS` (`8.0`), `COMMENTARY_ENABLED` (`true`), `COMMENTARY_QUEUE_MAXSIZE` (`200`).

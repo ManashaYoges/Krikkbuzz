@@ -385,6 +385,24 @@ class ConnectionManager:
             ),
         )
 
+    async def broadcast_commentary_update(
+        self,
+        match_id: str,
+        seq: int,
+        payload: dict[str, Any],
+    ) -> None:
+        """Broadcast persisted AI commentary for an existing delivery sequence."""
+        await self.broadcast(
+            match_id,
+            build_ws_event(
+                event_type="commentary_update",
+                match_id=match_id,
+                seq=int(seq),
+                replayed=False,
+                data=payload,
+            ),
+        )
+
     async def close_all(self) -> None:
         """Gracefully close all active WebSocket connections during app shutdown."""
         async with self._rooms_lock:

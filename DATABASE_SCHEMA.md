@@ -237,14 +237,16 @@ Append-only persistent ball-by-ball log. Strictly ordered by `(match_id, seq)`.
 | `event_type` | `string` | `"dot"` \| `"run"` \| `"four"` \| `"six"` \| `"wicket"` \| `"wide"` \| `"no_ball"` \| `"bye"` \| `"leg_bye"` |
 | `runs_total` | `int` | `runs_batter + runs_extra` |
 | `scoreboard_snapshot` | `object` | Exact cumulative scoreboard *after* this delivery (makes replay self-contained) |
-| `commentary_status` | `string` | `"pending"` \| `"ready"` \| `"fallback"` |
-| `commentary_source` | `string` | `null` \| `"gemini"` \| `"fallback_template"` |
+| `commentary_status` | `string` | `"pending"` \| `"generated"` \| `"failed"` (legacy `"ready"` / `"fallback"` still accepted on read) |
+| `commentary_source` | `string` | `null` \| `"gemini"` |
+| `commentary_generated_at` | `datetime` \| `null` | UTC timestamp when commentary was generated/attempted |
 | `source` | `string` | `"simulator"` \| `"admin_manual"` |
 
 **Indexes:**
-- `{ match_id: 1, seq: 1 }` — **`unique: true`** (enforces strict ordering & prevents duplicates)
-- `{ match_id: 1, cycle: 1, over: 1, seq: 1 }` — fast over aggregation for scoring & Ask the Match
-- `{ match_id: 1, created_at: -1 }` — recent deliveries lookups
+- `{ match_id: 1, seq: 1 }` — **`unique: true`** (`uq_balls_match_seq`)
+- `{ match_id: 1, cycle: 1, over: 1, seq: 1 }` — (`idx_balls_match_cycle_over_seq`)
+- `{ match_id: 1, created_at: -1 }` — (`idx_balls_match_created`)
+- `{ match_id: 1, commentary_status: 1, seq: 1 }` — (`idx_balls_match_commentary_status`, recovery & history lookups)
 
 ---
 

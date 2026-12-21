@@ -7,6 +7,7 @@ import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.routes.ai import router as ai_router
 from app.api.routes.auth import router as auth_router
 from app.api.routes.chat import router as chat_router
 from app.api.routes.health import router as health_router
@@ -23,7 +24,10 @@ from app.repositories.chat_repository import ChatRepository
 from app.repositories.leaderboard_repository import LeaderboardRepository
 from app.repositories.match_repository import MatchRepository
 from app.repositories.prediction_repository import PredictionRepository
+from app.services.ai_service import GeminiAskService, GeminiCommentaryService
+from app.services.ask_service import AskService
 from app.services.chat_service import ChatService
+from app.services.commentary_worker import CommentaryWorker
 from app.services.match_service import MatchService
 from app.services.moderation_service import GeminiModerationService
 from app.services.prediction_service import PredictionService
@@ -63,12 +67,22 @@ def create_app(
             ws_manager=ws_manager,
             client=db_manager.client,
         )
+        commentary_provider = GeminiCommentaryService(settings)
+        commentary_worker = CommentaryWorker(
+            ball_repo,
+            commentary_provider,
+            ws_manager=ws_manager,
+            max_queue_size=settings.COMMENTARY_QUEUE_MAXSIZE,
+        )
+        ask_provider = GeminiAskService(settings)
+        ask_service = AskService(match_repo, ball_repo, ask_provider)
         match_service = MatchService(
             match_repo,
             ball_repo,
             ws_manager=ws_manager,
             client=db_manager.client,
             prediction_service=prediction_service,
+            on_ball_persisted=commentary_worker.enqueue if settings.COMMENTARY_ENABLED else None,
         )
         prediction_service.bind_match_service(match_service)
         moderation_service = GeminiModerationService(settings)
@@ -85,10 +99,13 @@ def create_app(
             interval_seconds=settings.SIMULATOR_INTERVAL_SECONDS,
             on_status_change=_set_simulator_running,
         )
+        app.state.ball_repo = ball_repo
         app.state.match_service = match_service
         app.state.prediction_service = prediction_service
         app.state.moderation_service = moderation_service
         app.state.chat_service = chat_service
+        app.state.commentary_worker = commentary_worker
+        app.state.ask_service = ask_service
         app.state.simulator = simulator
 
         if await db_manager.ping():
@@ -96,6 +113,9 @@ def create_app(
             await seed_admin_user(db, settings)
             await match_service.ensure_demo_match()
             await prediction_service.reconcile_pending_predictions("demo")
+            if settings.COMMENTARY_ENABLED:
+                await commentary_worker.start()
+                await commentary_worker.recover_pending_commentary("demo")
             if auto_simulate:
                 await simulator.start()
         else:
@@ -106,14 +126,15 @@ def create_app(
             yield
         finally:
             await simulator.stop()
+            await commentary_worker.stop()
             await ws_manager.close_all()
             await db_manager.close()
             logger.info("Shutdown complete for %s", settings.APP_NAME)
 
     app = FastAPI(
         title="Krikbuzz Live API",
-        version="0.5.0",
-        description="Real-time cricket match centre backend (Phase 5: Match Engine, WS, Predictions & Moderated Chat).",
+        version="0.6.0",
+        description="Real-time cricket match centre backend (Phase 6: Live WS, Predictions, Chat, AI Commentary & Ask the Match).",
         lifespan=lifespan,
     )
 
@@ -121,10 +142,13 @@ def create_app(
     app.state.db_manager = db_manager
     app.state.ws_manager = ws_manager
     app.state.simulator_running = False
+    app.state.ball_repo = None
     app.state.match_service = None
     app.state.prediction_service = None
     app.state.moderation_service = None
     app.state.chat_service = None
+    app.state.commentary_worker = None
+    app.state.ask_service = None
     app.state.simulator = None
 
     app.add_middleware(
@@ -137,12 +161,13 @@ def create_app(
 
     register_exception_handlers(app)
 
-    # Phase 2, 3, 4 & 5 routers
+    # Phase 2, 3, 4, 5 & 6 routers
     app.include_router(health_router)
     app.include_router(auth_router)
     app.include_router(matches_router)
     app.include_router(predictions_router)
     app.include_router(chat_router)
+    app.include_router(ai_router)
     app.include_router(ws_router)
 
     return app

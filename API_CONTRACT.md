@@ -401,32 +401,84 @@ Validation:
 
 **Auth:** Required (`fan` or `admin`)
 
-**Request Body:**
+**Request Body** (`extra="forbid"`):
 ```json
 {
-  "question": "How many wickets have fallen and who hit the latest boundary?"
+  "question": "How many wickets have fallen and what is the current run rate?"
 }
 ```
 
 Validation:
 - `question`: non-empty trimmed string, `3..300` chars.
+- Unexpected/spoofed fields (`match_context`, `system_instruction`, `user_id`) rejected with `422`.
+
+**Grounding Rules:**
+- Backend computes exact runs, wickets, overs, run rate, extras, fours/sixes, batter/bowler stats, last over, and previous innings summary in Python from persisted MongoDB records.
+- Gemini answers using ONLY the structured `<match_context>` (prompt-injection safe `<untrusted_question>` wrapper).
+- Unsupported questions (weather, player thoughts, future predictions, personal opinions, unstored data) return `200 OK` with `supported: false` and `citations: []` rather than fabricating answers.
+- Hallucinated `cited_seqs` not present in the retrieved DB context are stripped automatically.
 
 **Response `200 OK`:**
 ```json
 {
   "match_id": "demo",
-  "question": "How many wickets have fallen and who hit the latest boundary?",
-  "answer": "India have lost 1 wicket (22/1 in 2.2 overs). The latest boundary was a four by R. Sharma off M. Starc at seq 11 (1.5).",
+  "question": "How many wickets have fallen and what is the current run rate?",
+  "answer": "India have lost 1 wicket (22/1 in 2.2 overs) with a run rate of 9.43.",
+  "supported": true,
   "citations": [
-    { "seq": 11, "over_ball": "1.5", "event_type": "four" }
+    { "seq": 14, "over_ball": "2.2", "event_type": "run" }
   ],
   "grounded_on_seq": 14,
+  "cycle": 1,
+  "innings": 1,
   "model": "gemini-2.5-flash",
   "fallback": false
 }
 ```
 
-**Errors:** `401` unauthorized, `404` match not found, `422` invalid question.
+**Errors:** `401` unauthorized, `404` match not found (`MATCH_NOT_FOUND`), `422` invalid question (`VALIDATION_ERROR`), `503` AI service unavailable (`ASK_SERVICE_UNAVAILABLE`).
+
+---
+
+## 10b. `GET /api/matches/{id}/commentary`
+
+**Auth:** Public  
+**Query Parameters:**
+- `limit` (int, optional, default `50`, max `200`): Bounded count of most recent deliveries returned in ascending `seq` order.
+- `cycle` (int, optional, min `1`): Filter to a specific match cycle.
+- `innings` (int, optional, `1` or `2`): Filter to a specific innings.
+
+**Response `200 OK`:**
+```json
+{
+  "match_id": "demo",
+  "cycle": null,
+  "innings": null,
+  "count": 1,
+  "items": [
+    {
+      "seq": 25,
+      "match_id": "demo",
+      "cycle": 1,
+      "innings": 1,
+      "over": 5,
+      "ball_in_over": 1,
+      "over_ball_label": "4.1",
+      "event_type": "four",
+      "runs_total": 4,
+      "is_wicket": false,
+      "batter": "V. Kohli",
+      "bowler": "M. Starc",
+      "commentary": "V. Kohli drives M. Starc cleanly for four!",
+      "commentary_status": "generated",
+      "commentary_source": "gemini",
+      "commentary_generated_at": "2026-12-21T10:36:12Z"
+    }
+  ]
+}
+```
+
+**Errors:** `404` match not found, `422` invalid query parameters.
 
 ---
 

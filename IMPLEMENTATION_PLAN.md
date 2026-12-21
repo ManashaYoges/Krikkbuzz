@@ -68,13 +68,13 @@ A controlled, verifiable rollout covering **M1–M7**. Each phase ends with expl
 - Match-isolated `chat_message` WebSocket broadcast strictly after commit.
 - **Verification**: Mocked moderation & API tests, concurrent burst (8 requests → 5×`201`, 3×`429`), WS match isolation, and isolated Atlas txn rollback test (`krikbuzz_live_test_phase5`).
 
-### Phase 6 — Asynchronous AI Commentary & Grounded Ask the Match (M6)
-- Implement `services/commentary_worker.py` (`asyncio.Queue`, bounded size, background task started in FastAPI lifespan).
-- Hook `match_service.record_ball` to enqueue `(match_id, seq)` *after* DB write & WS `ball` broadcast.
-- Implement Gemini commentary prompt + deterministic fallback template when key is absent or request times out; broadcast `commentary_update`.
-- Implement database-grounded `ask_match` pipeline in `services/ai_service.py` (match summary, recent 30 balls, wickets, boundaries, cited `seq` refs).
-- Wire route: `POST /api/matches/{id}/ask`.
-- **Verification**: Simulate Gemini timeout/error → ball feed continues with zero blocking and marks `commentary_status: "fallback"`; verify `/ask` cites real `seq` numbers and refuses to fabricate facts.
+### Phase 6 — Asynchronous AI Commentary & Grounded Ask the Match (M6) *(Completed)*
+- Implemented `models/ai.py`, `services/ai_service.py`, `services/commentary_worker.py`, `services/ask_service.py`, `api/routes/ai.py`.
+- Non-blocking `CommentaryWorker` (`asyncio.Queue`, bounded `COMMENTARY_QUEUE_MAXSIZE=200`, dedup set, recent-line repetition guard) triggered via `MatchService` post-commit hook *after* releasing the per-match lock; never blocks `record_ball` or delays WS `ball` broadcasts.
+- Conditional DB update (`commentary_status in ["pending", "failed"]`) ensures at most one accepted `"generated"` line per ball, supports retrying `"failed"` items, and recovers `"pending"` items on startup without regenerating completed commentary.
+- Broadcasts `commentary_update` strictly after persistence; exposes bounded `GET /api/matches/{id}/commentary`.
+- `POST /api/matches/{id}/ask` (JWT required, `fan` and `admin`) computes exact cricket stats in Python from persisted MongoDB data, wraps `<match_context>` + `<untrusted_question>`, filters hallucinated citations, refuses unsupported questions (`supported: false`), and fails safely with HTTP `503` when Gemini is unavailable/unconfigured.
+- **Verification**: Mocked commentary/QA tests (non-blocking gate test, persist-before-broadcast, dedup, retry, recovery, history bounds/isolation, grounding stats, previous innings isolation, prompt-injection neutralization, unsupported refusal, 503 safety) and isolated Atlas tests (`krikbuzz_live_test_phase6`).
 
 ### Phase 7 — Responsive Accessible Frontend (M7)
 - Prerequisite: Install Node.js LTS locally, then `npm install` in `frontend/`.

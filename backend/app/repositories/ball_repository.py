@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
-from pymongo import ASCENDING, DESCENDING
+from pymongo import ASCENDING, DESCENDING, ReturnDocument
 
 
 class BallRepository:
@@ -114,3 +115,94 @@ class BallRepository:
         """Return the highest-``seq`` persisted ball for a match, or ``None``."""
         docs = await self.get_latest_balls(match_id, limit=1)
         return docs[0] if docs else None
+
+    async def get_ball_by_seq(
+        self,
+        match_id: str,
+        seq: int,
+        *,
+        session: Any = None,
+    ) -> dict[str, Any] | None:
+        """Return a single persisted ball by ``(match_id, seq)``."""
+        return await self._collection.find_one(
+            {"match_id": match_id, "seq": int(seq)},
+            session=session,
+        )
+
+    async def save_commentary_if_incomplete(
+        self,
+        match_id: str,
+        seq: int,
+        *,
+        commentary: str | None,
+        commentary_status: str,
+        commentary_source: str | None,
+        generated_at: datetime,
+    ) -> dict[str, Any] | None:
+        """Conditionally persist commentary ONLY if the ball is not yet ``generated``.
+
+        Guarantees each ball receives at most one accepted commentary result and
+        supports retrying ``"failed"`` items without overwriting completed ones.
+        """
+        return await self._collection.find_one_and_update(
+            {
+                "match_id": match_id,
+                "seq": int(seq),
+                "commentary_status": {"$in": ["pending", "failed"]},
+            },
+            {
+                "$set": {
+                    "commentary": commentary,
+                    "commentary_status": commentary_status,
+                    "commentary_source": commentary_source,
+                    "commentary_generated_at": generated_at,
+                }
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+
+    async def find_incomplete_commentary(
+        self,
+        match_id: str,
+        *,
+        statuses: list[str] | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Return deliveries awaiting commentary generation ordered ascending by ``seq``."""
+        safe_limit = max(1, min(limit, 500))
+        target_statuses = statuses if statuses is not None else ["pending"]
+        cursor = (
+            self._collection.find(
+                {
+                    "match_id": match_id,
+                    "commentary_status": {"$in": target_statuses},
+                }
+            )
+            .sort([("seq", ASCENDING)])
+            .limit(safe_limit)
+        )
+        return await cursor.to_list(length=safe_limit)
+
+    async def get_commentary_history(
+        self,
+        match_id: str,
+        *,
+        limit: int = 50,
+        cycle: int | None = None,
+        innings: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return the most recent ``limit`` deliveries for a match ordered ascending by ``seq``."""
+        safe_limit = max(1, min(limit, 200))
+        query: dict[str, Any] = {"match_id": match_id}
+        if cycle is not None:
+            query["cycle"] = int(cycle)
+        if innings is not None:
+            query["innings"] = int(innings)
+        cursor = (
+            self._collection.find(query)
+            .sort([("seq", DESCENDING)])
+            .limit(safe_limit)
+        )
+        docs = await cursor.to_list(length=safe_limit)
+        docs.reverse()
+        return docs

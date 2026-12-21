@@ -49,6 +49,7 @@ async def test_ensure_indexes_creates_all_required_indexes(fake_db: FakeDatabase
     assert ball_indexes["uq_balls_match_seq"]["unique"] is True
     assert "idx_balls_match_cycle_over_seq" in ball_indexes
     assert "idx_balls_match_created" in ball_indexes
+    assert "idx_balls_match_commentary_status" in ball_indexes
 
     pred_indexes = {idx["name"]: idx for idx in fake_db.predictions.indexes}
     assert pred_indexes["uq_predictions_match_cycle_innings_over_user"]["unique"] is True
