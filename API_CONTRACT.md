@@ -1,0 +1,455 @@
+# Krikbuzz Live — API Contract (`API_CONTRACT.md`)
+
+Base URL (dev): `http://localhost:8000`  
+Content-Type: `application/json`  
+Auth Header: `Authorization: Bearer <access_token>`
+
+> All 11 mandatory endpoints below match the required contract verbatim. Do **not** rename paths or introduce alternate endpoints for these operations.
+
+---
+
+## Common Error Format
+
+```json
+{
+  "detail": "Human-readable explanation",
+  "code": "MACHINE_READABLE_CODE"
+}
+```
+
+| HTTP Status | Meaning |
+|---|---|
+| `400` | Invalid request / business rule violation (e.g., prediction over already locked) |
+| `401` | Missing, malformed, or expired JWT |
+| `403` | Authenticated user lacks required role (e.g., fan calling `/simulate`) |
+| `404` | Match or resource not found |
+| `409` | Duplicate conflict (e.g., email already registered, prediction already placed for over) |
+| `422` | Schema validation error OR **chat message blocked by AI moderation** |
+| `429` | Rate limit exceeded (chat > 5 messages / 10s); includes `Retry-After` header |
+| `500` | Unexpected server error (sanitized message; no stack trace) |
+
+---
+
+## 1. `GET /api/health`
+
+**Auth:** Public
+
+**Response `200 OK`:**
+```json
+{
+  "status": "ok",
+  "service": "krikbuzz-live",
+  "database": "connected",
+  "simulator": {
+    "enabled": true,
+    "running": true,
+    "match_id": "demo",
+    "interval_seconds": 3.0
+  },
+  "timestamp": "2026-12-21T10:35:00Z"
+}
+```
+
+---
+
+## 2. `POST /api/auth/signup`
+
+**Auth:** Public  
+**Security note:** Server **always** assigns `"role": "fan"`. Any extra fields such as `"role"` supplied by the client are rejected with HTTP `422` (`extra="forbid"`).
+
+**Request Body:**
+```json
+{
+  "email": "fan@example.com",
+  "username": "CricketFan07",
+  "password": "StrongPassword123!"
+}
+```
+
+Validation:
+- `email`: valid email format
+- `username`: 3–30 chars, alphanumeric + underscore/space
+- `password`: min 8 chars, max 128 chars
+
+**Response `201 Created`:**
+```json
+{
+  "access_token": "eyJhbGciOiJIUzI1NiIs...",
+  "token_type": "bearer",
+  "expires_in": 86400,
+  "user": {
+    "id": "67668e3b...",
+    "email": "fan@example.com",
+    "username": "CricketFan07",
+    "role": "fan"
+  }
+}
+```
+
+**Errors:** `409` email already exists, `422` validation error.
+
+---
+
+## 3. `POST /api/auth/login`
+
+**Auth:** Public
+
+**Request Body:**
+```json
+{
+  "email": "fan@example.com",
+  "password": "StrongPassword123!"
+}
+```
+
+**Response `200 OK`:**
+```json
+{
+  "access_token": "eyJhbGciOiJIUzI1NiIs...",
+  "token_type": "bearer",
+  "expires_in": 86400,
+  "user": {
+    "id": "67668e3b...",
+    "email": "fan@example.com",
+    "username": "CricketFan07",
+    "role": "fan"
+  }
+}
+```
+
+**Errors:** `401` invalid credentials (generic message to prevent account enumeration).
+
+---
+
+## 4. `GET /api/matches`
+
+**Auth:** Public
+
+**Response `200 OK`:**
+```json
+{
+  "matches": [
+    {
+      "id": "demo",
+      "title": "India vs Australia — Demo T20",
+      "format": "T20",
+      "status": "live",
+      "venue": "Krikbuzz Arena (Simulated)",
+      "max_overs": 20,
+      "teams": {
+        "batting": { "code": "IND", "name": "India" },
+        "bowling": { "code": "AUS", "name": "Australia" }
+      },
+      "cycle": 1,
+      "last_seq": 14,
+      "scoreboard": {
+        "runs": 22,
+        "wickets": 1,
+        "legal_balls": 14,
+        "overs_display": "2.2",
+        "run_rate": 9.43,
+        "extras": 2,
+        "current_over": 3,
+        "next_ball_in_over": 3,
+        "fours": 2,
+        "sixes": 1,
+        "striker": "V. Kohli",
+        "non_striker": "R. Sharma",
+        "bowler": "M. Starc",
+        "last_ball_summary": "1 run"
+      },
+      "is_demo": true,
+      "updated_at": "2026-12-21T10:35:12Z"
+    }
+  ]
+}
+```
+
+---
+
+## 5. `GET /api/matches/{id}/balls?since={seq}`
+
+**Auth:** Public  
+**Query Parameters:**
+- `since` (int, default `0`, min `0`): Return all deliveries with `seq > since` in strictly ascending `seq` order.
+- `limit` (int, optional, default `200`, max `500`): Caps page size for very large catch-ups.
+
+**Response `200 OK`:**
+```json
+{
+  "match_id": "demo",
+  "since": 12,
+  "latest_seq": 14,
+  "has_more": false,
+  "scoreboard": {
+    "runs": 22,
+    "wickets": 1,
+    "legal_balls": 14,
+    "overs_display": "2.2",
+    "run_rate": 9.43,
+    "current_over": 3
+  },
+  "balls": [
+    {
+      "seq": 13,
+      "cycle": 1,
+      "over": 3,
+      "ball_in_over": 1,
+      "delivery_attempt": 1,
+      "over_ball_label": "2.1",
+      "is_legal": true,
+      "event_type": "dot",
+      "runs_batter": 0,
+      "runs_extra": 0,
+      "runs_total": 0,
+      "extra_type": null,
+      "is_wicket": false,
+      "wicket_kind": null,
+      "batter": "V. Kohli",
+      "bowler": "M. Starc",
+      "description": "Defended solidly back to the bowler.",
+      "scoreboard_snapshot": {
+        "runs": 21,
+        "wickets": 1,
+        "legal_balls": 13,
+        "overs_display": "2.1",
+        "run_rate": 9.69
+      },
+      "commentary": "Good disciplined line from Starc, Kohli respects it.",
+      "commentary_status": "ready",
+      "created_at": "2026-12-21T10:35:09Z"
+    }
+  ]
+}
+```
+
+**Errors:** `404` match not found, `422` invalid query param.
+
+---
+
+## 6. `WS /ws?matchId={id}&since={seq}`
+
+Full event catalog, framing, replay algorithm, and heartbeat rules are defined in [WEBSOCKET_DESIGN.md](./WEBSOCKET_DESIGN.md).
+
+---
+
+## 7. `POST /api/matches/{id}/predictions`
+
+**Auth:** Required (`fan` or `admin`)
+
+**Request Body:**
+```json
+{
+  "over": 4,
+  "runs_bucket": "6-10",
+  "wicket_in_over": false
+}
+```
+
+Validation:
+- `over`: int `1..max_overs`
+- `runs_bucket`: `"0-5"` | `"6-10"` | `"11-15"` | `"16+"`
+- `wicket_in_over`: optional `bool` (`null` if omitted)
+
+**Server Locking Rules:**
+- Prediction targets the match's **active `cycle`**.
+- Rejected with `400` (`PREDICTION_OVER_LOCKED`) if the over has already started or completed (i.e., any delivery exists in `(cycle, over)` or `over < current_over`).
+- Rejected with `409` (`PREDICTION_DUPLICATE`) if the user already submitted a prediction for `(match_id, cycle, over)`.
+
+**Response `201 Created`:**
+```json
+{
+  "prediction": {
+    "id": "67669...",
+    "match_id": "demo",
+    "cycle": 1,
+    "over": 4,
+    "user_id": "67668...",
+    "username": "CricketFan07",
+    "runs_bucket": "6-10",
+    "wicket_in_over": false,
+    "status": "pending",
+    "points_awarded": 0,
+    "created_at": "2026-12-21T10:35:20Z"
+  }
+}
+```
+
+**Scoring Rules (applied automatically at end of over):**
+- Exact `runs_bucket` match: **+10 points**
+- Correct `wicket_in_over` prediction (when non-null): **+5 points**
+
+---
+
+## 8. `GET /api/matches/{id}/leaderboard`
+
+**Auth:** Public  
+**Query Parameters:**
+- `limit` (int, optional, default `20`, max `100`)
+
+**Response `200 OK`:**
+```json
+{
+  "match_id": "demo",
+  "cycle": 1,
+  "updated_at": "2026-12-21T10:42:00Z",
+  "entries": [
+    {
+      "rank": 1,
+      "user_id": "67668...",
+      "username": "CricketFan07",
+      "total_points": 35,
+      "correct_predictions": 3,
+      "total_predictions": 5,
+      "streak": 2
+    }
+  ]
+}
+```
+
+**Errors:** `404` match not found.
+
+---
+
+## 9. `POST /api/matches/{id}/chat`
+
+**Auth:** Required (`fan` or `admin`)  
+**Rate Limit:** **5 messages per 10 seconds per user** (sliding window).  
+**Moderation:** Two-stage deterministic + Gemini check **before** storing or broadcasting.
+
+**Request Body:**
+```json
+{
+  "text": "What a cover drive from Kohli!"
+}
+```
+
+Validation:
+- `text`: non-empty trimmed string, `1..300` chars.
+
+**Response `201 Created`:**
+```json
+{
+  "message": {
+    "id": "6766a...",
+    "match_id": "demo",
+    "user_id": "67668...",
+    "username": "CricketFan07",
+    "text": "What a cover drive from Kohli!",
+    "moderation_source": "gemini",
+    "created_at": "2026-12-21T10:36:01Z"
+  }
+}
+```
+
+**Errors:**
+- **`422 Unprocessable Entity`** — Message blocked by AI moderation:
+  ```json
+  {
+    "detail": "Message blocked by moderation: abusive or disrespectful language detected.",
+    "code": "CHAT_MODERATION_BLOCKED",
+    "category": "harassment"
+  }
+  ```
+- **`429 Too Many Requests`** — Exceeded 5 messages / 10 seconds:
+  ```json
+  {
+    "detail": "Rate limit exceeded. Please wait before sending another message.",
+    "code": "CHAT_RATE_LIMITED",
+    "retry_after_seconds": 3.4
+  }
+  ```
+  Header: `Retry-After: 4`
+
+---
+
+## 10. `POST /api/matches/{id}/ask`
+
+**Auth:** Required (`fan` or `admin`)
+
+**Request Body:**
+```json
+{
+  "question": "How many wickets have fallen and who hit the latest boundary?"
+}
+```
+
+Validation:
+- `question`: non-empty trimmed string, `3..300` chars.
+
+**Response `200 OK`:**
+```json
+{
+  "match_id": "demo",
+  "question": "How many wickets have fallen and who hit the latest boundary?",
+  "answer": "India have lost 1 wicket (22/1 in 2.2 overs). The latest boundary was a four by R. Sharma off M. Starc at seq 11 (1.5).",
+  "citations": [
+    { "seq": 11, "over_ball": "1.5", "event_type": "four" }
+  ],
+  "grounded_on_seq": 14,
+  "model": "gemini-2.5-flash",
+  "fallback": false
+}
+```
+
+**Errors:** `401` unauthorized, `404` match not found, `422` invalid question.
+
+---
+
+## 11. `POST /api/matches/{id}/simulate`
+
+**Auth:** Required (**`admin` role only**)
+
+Allows admins to inject a deterministic or random delivery immediately (useful for live judging, tests, and demonstrating reconnect/scoring/commentary).
+
+**Request Body** (all fields optional; omitting fields or sending `{}` generates a random realistic delivery):
+```json
+{
+  "event_type": "six",
+  "runs_batter": 6,
+  "runs_extra": 0,
+  "extra_type": null,
+  "is_wicket": false,
+  "wicket_kind": null,
+  "batter": "V. Kohli",
+  "bowler": "M. Starc",
+  "description": "Launched high over long-on for a massive six!"
+}
+```
+
+**Response `201 Created`:**
+```json
+{
+  "match_id": "demo",
+  "ball": {
+    "seq": 15,
+    "cycle": 1,
+    "over": 3,
+    "ball_in_over": 3,
+    "over_ball_label": "2.3",
+    "is_legal": true,
+    "event_type": "six",
+    "runs_total": 6,
+    "is_wicket": false,
+    "scoreboard_snapshot": {
+      "runs": 28,
+      "wickets": 1,
+      "legal_balls": 15,
+      "overs_display": "2.3",
+      "run_rate": 11.2
+    },
+    "commentary": null,
+    "commentary_status": "pending",
+    "source": "admin_manual",
+    "created_at": "2026-12-21T10:36:10Z"
+  }
+}
+```
+
+**Errors:** `401` unauthenticated, **`403`** authenticated as `fan`, `404` match not found, `422` invalid event combination.
+
+---
+
+## Note on Competition Problem Statement Alignment
+
+Before implementing Phase 2/3/4 modules, if the official competition problem statement specifies any exact field aliases (e.g., `token` vs `access_token`, `message` vs `text`, or specific prediction market names), we will reconcile those field names in Pydantic schemas while keeping all 11 endpoint URLs and HTTP status codes identical.

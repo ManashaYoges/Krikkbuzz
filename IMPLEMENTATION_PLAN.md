@@ -1,0 +1,100 @@
+# Krikbuzz Live — Phased Implementation Plan (`IMPLEMENTATION_PLAN.md`)
+
+A controlled, verifiable rollout covering **M1–M7**. Each phase ends with explicit verification checks before advancing to the next.
+
+---
+
+## Phase Overview
+
+| Phase | Focus | Requirements | Gate Criteria |
+|---|---|---|---|
+| **Phase 1** *(Current)* | Architecture, contracts, project scaffold | All (Foundation) | Docs & clean folder structure approved |
+| **Phase 2** | Backend core, MongoDB, Auth & RBAC | **M1** | Health, signup/login, JWT, fan vs admin 403 tests pass |
+| **Phase 3** | Match engine, `demo` simulator, ball feed, WS replay | **M2, M3** | Continuous 3s loop, exact scoreboard math, reconnect replay with zero gaps/dups verified |
+| **Phase 4** | Predictions, locking, scoring & leaderboard | **M4** | Lock enforcement, idempotent over scoring, live WS leaderboard updates verified |
+| **Phase 5** | Realtime fan chat, 5/10s rate limit & Gemini moderation | **M5** | 6th msg in 10s returns 429, abusive msg returns 422 and never persists/broadcasts |
+| **Phase 6** | Non-blocking AI commentary & grounded Ask the Match | **M6** | Live feed unaffected by Gemini latency/failure; cited DB-grounded answers verified |
+| **Phase 7** | React + Vite UI (mobile-first, accessible, polished) | **M7** + full integration | Responsive layouts, loading/empty/error states, keyboard nav, ARIA live regions verified |
+| **Phase 8** | End-to-end QA, security audit, docs & deployment | All | Clean Git history, full test suite green, live env deployment verified |
+
+---
+
+## Detailed Phase Breakdown
+
+### Phase 2 — Backend Core, Database & Authentication (M1)
+- Create Python `.venv`, install `backend/requirements.txt`.
+- Implement `core/config.py`, `core/logging.py`, `core/database.py` (Motor + startup indexes), `core/security.py` (Argon2id + JWT HS256).
+- Implement `repositories/user_repository.py`, `services/auth_service.py`.
+- Wire FastAPI app factory (`app/main.py`) with lifespan, CORS, global exception handlers, and routes:
+  - `GET /api/health`
+  - `POST /api/auth/signup` (always `role="fan"`)
+  - `POST /api/auth/login`
+- Add optional idempotent admin seed (`SEED_ADMIN_EMAIL` / `SEED_ADMIN_PASSWORD`).
+- **Verification**: `pytest` covering signup/login/duplicate email/weak password/invalid JWT/role enforcement (`role` spoof in signup ignored).
+
+### Phase 3 — Match Engine, Demo Simulator & WebSocket Replay (M2, M3)
+- Implement `repositories/match_repository.py`, `repositories/ball_repository.py`.
+- Implement `services/match_service.py`:
+  - Per-match `asyncio.Lock` + atomic `matches.last_seq` `$inc`
+  - Cricket rules: legal balls vs wides/no-balls, `overs_display`, `run_rate`, wicket/over rollover into new `cycle`
+- Implement `services/simulator_service.py` (infinite `demo` loop, `interval <= 3.0s`).
+- Implement `ws/manager.py` (register-first, buffer-during-replay, dedup flush, heartbeat pings, slow-client close).
+- Wire routes:
+  - `GET /api/matches`
+  - `GET /api/matches/{id}/balls?since={seq}`
+  - `WS /ws?matchId={id}&since={seq}`
+  - `POST /api/matches/{id}/simulate` (`require_admin`)
+- **Verification**:
+  - Unit tests for scoreboard math (wides, no-balls, byes, 6th ball rollover, run rate at 0 balls).
+  - Integration test: disconnect at `seq=N`, emit 5 balls, reconnect with `since=N` → all 5 balls received once in strict order.
+  - Admin vs fan RBAC test on `/simulate` (401 unauth, 403 fan, 201 admin).
+
+### Phase 4 — Over-Based Predictions, Locking, Scoring & Leaderboard (M4)
+- Implement `repositories/prediction_repository.py`, `repositories/leaderboard_repository.py`.
+- Implement `services/prediction_service.py`:
+  - Lock check against current match `cycle`/`over`/deliveries
+  - Idempotent atomic settlement (`pending -> scored`) triggered on 6th legal ball of each over
+  - Atomic `$inc` leaderboard upsert + `prediction_settled` & `leaderboard_update` WS broadcasts
+  - Void unsettled predictions on cycle rollover (e.g., all-out before over 20)
+- Wire routes:
+  - `POST /api/matches/{id}/predictions`
+  - `GET /api/matches/{id}/leaderboard`
+- **Verification**: Test open vs locked over (400), duplicate submission (409), accurate scoring math, double-score idempotency, tie-breaking order.
+
+### Phase 5 — Realtime Fan Chat, Rate Limiting & AI Moderation (M5)
+- Implement `services/ai_service.py` (base async `google-genai` client with timeouts & JSON parsing).
+- Implement `repositories/chat_repository.py`.
+- Implement `services/chat_service.py`:
+  - In-memory sliding-window rate limiter (5 msgs / 10s / user → HTTP 429 + `Retry-After`)
+  - Stage 1 deterministic abuse filter + Stage 2 Gemini moderation → HTTP 422
+  - Persist approved message → broadcast `chat_message` over WS
+- Wire route: `POST /api/matches/{id}/chat`.
+- **Verification**: Burst 6 messages in 1s (5 succeed, 6th returns 429); abusive message returns 422 and does not appear in DB or WS; clean message broadcasts in real time.
+
+### Phase 6 — Asynchronous AI Commentary & Grounded Ask the Match (M6)
+- Implement `services/commentary_worker.py` (`asyncio.Queue`, bounded size, background task started in FastAPI lifespan).
+- Hook `match_service.record_ball` to enqueue `(match_id, seq)` *after* DB write & WS `ball` broadcast.
+- Implement Gemini commentary prompt + deterministic fallback template when key is absent or request times out; broadcast `commentary_update`.
+- Implement database-grounded `ask_match` pipeline in `services/ai_service.py` (match summary, recent 30 balls, wickets, boundaries, cited `seq` refs).
+- Wire route: `POST /api/matches/{id}/ask`.
+- **Verification**: Simulate Gemini timeout/error → ball feed continues with zero blocking and marks `commentary_status: "fallback"`; verify `/ask` cites real `seq` numbers and refuses to fabricate facts.
+
+### Phase 7 — Responsive Accessible Frontend (M7)
+- Prerequisite: Install Node.js LTS locally, then `npm install` in `frontend/`.
+- Configure Vite + Tailwind CSS + accessible high-contrast cricket broadcast theme (mobile-first, light/dark legible contrast).
+- Build `api/client.js`, `context/AuthContext.jsx`, `hooks/useMatchSocket.js`, `hooks/useMatchFeed.js`.
+- Build views/components:
+  - Sticky live scoreboard (`aria-live="polite"`) + connection status indicator
+  - Ball-by-ball timeline with commentary status shimmer & cycle divider
+  - Predictions panel (locked/open visual states, accessible radio/select controls) + live leaderboard
+  - Fan chat panel (rate-limit countdown, HTTP 422 moderation error alert)
+  - Ask the Match panel (suggested prompts, cited ball badges)
+  - Admin simulate control bar (hidden from fans; backend enforces 403 regardless)
+- Ensure loading skeletons, empty states, error boundaries/banners, keyboard navigation (focus rings, skip link, tab order), and ARIA labels.
+- **Verification**: Build succeeds (`npm run build`), manual responsive checks (375px mobile, 768px tablet, 1280px desktop), keyboard-only walkthrough, WS disconnect/reconnect replay test in browser.
+
+### Phase 8 — QA, Hardening & Deployment Readiness
+- Run full backend `pytest` suite and frontend build/lint checks.
+- Verify no secrets committed (`git status`, `.gitignore` audit, `.env.example` check).
+- Document local startup steps, demo credentials policy, and production deploy guide in `README.md`.
+- Initialize Git repo, commit cleanly, and push to GitHub (when remote is provided).
