@@ -2,7 +2,7 @@
 
 Real-time cricket match centre with AI commentary, grounded match Q&A, over-based predictions, live leaderboard, and moderated fan chat.
 
-> **Status:** Phase 3 complete (Backend Core, Auth/RBAC, Match Engine, Continuous Demo Simulator, REST APIs, and Zero-Gap WebSocket Replay). Phase 4+ modules (predictions, leaderboard, chat, AI commentary/Q&A, frontend UI) are not yet implemented.
+> **Status:** Phase 4 complete (Backend Core, Auth/RBAC, Match Engine with ACID Transactions, Continuous Demo Simulator, Zero-Gap WebSocket Replay, Over-Based Predictions, Scoring, and Cumulative Live Leaderboard). Phase 5+ modules (fan chat, AI commentary/Q&A, frontend UI) are not yet implemented.
 
 ## Stack
 
@@ -99,3 +99,9 @@ cd backend
 - **Atomicity & recovery (`backend/app/services/match_service.py`):** Uses a per-match `asyncio.Lock`, atomic `matches.last_seq` `$inc` via `find_one_and_update`, compound unique index `(match_id, seq)` on `balls`, and startup `reconcile_match_state`. No MongoDB multi-document transactions are required (compatible with standalone MongoDB and Atlas).
 - **Demo simulator (`backend/app/services/simulator_service.py`):** Runs continuously on startup via the shared `MatchService.record_ball` path, advances innings (`1` ↔ `2`) and `cycle` (`1, 2, 3...`) on 20 overs or 10 wickets while keeping `seq` monotonically increasing, recovers from transient tick errors, and shuts down cleanly.
 - **Zero-gap WebSocket replay (`backend/app/ws/manager.py`, `backend/app/api/routes/ws.py`):** Implements register-first, buffer-during-replay, `seq` deduplication, strict ascending ordering, single-writer outbound queues, slow-client eviction, and heartbeat `ping`/`pong`.
+
+## Phase 4 Highlights
+
+- **Over-based predictions (`POST /api/matches/{id}/predictions`):** Authenticated fans predict `0-5`, `6-10`, or `11+` for a 1-indexed over (`1..max_overs`) in the active innings. Enforces server-side locking under the shared per-match `asyncio.Lock` + MongoDB ACID transaction using both `delivery_attempt_in_over` and persisted `balls` (wides and no-balls lock the over immediately; locked/duplicate returns HTTP `409`).
+- **Scoring & idempotency:** Exact = `10`, adjacent = `3`, incorrect = `0` over ordered buckets `0-5 → 6-10 → 11+`, summing `runs_total` across all deliveries including extras. Scores atomically inside the `record_ball` transaction on over completion or innings end (final partial over); voids unstarted future overs. Conditional `pending -> scored` transitions prevent double-awarding on retries or restarts.
+- **Cumulative leaderboard (`GET /api/matches/{id}/leaderboard`):** Public, cumulative per `match_id` across repeated simulator cycles, deterministically ranked (`total_points` DESC, `correct_predictions` DESC, `partial_predictions` DESC, `total_predictions` ASC, `updated_at` ASC, `display_name` ASC, `user_id` ASC), and exposes no private user fields.

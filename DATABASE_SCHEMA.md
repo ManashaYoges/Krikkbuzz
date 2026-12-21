@@ -250,22 +250,23 @@ Append-only persistent ball-by-ball log. Strictly ordered by `(match_id, seq)`.
 
 ### 2.4 `predictions`
 
-Stores one prediction per user per `(match_id, cycle, over)`.
+Stores one prediction per user per `(match_id, cycle, innings, over)`.
 
 ```json
 {
   "_id": "ObjectId('...')",
   "match_id": "demo",
   "cycle": 1,
+  "innings": 1,
   "over": 4,
   "user_id": "67668...",
-  "username": "CricketFan07",
-  "runs_bucket": "6-10",
-  "wicket_in_over": false,
+  "display_name": "CricketFan07",
+  "bucket": "6-10",
   "status": "pending",
   "actual_runs": null,
-  "actual_wicket": null,
-  "points_awarded": 0,
+  "actual_bucket": null,
+  "result": null,
+  "points": 0,
   "created_at": "2026-12-21T10:35:20Z",
   "scored_at": null
 }
@@ -273,49 +274,59 @@ Stores one prediction per user per `(match_id, cycle, over)`.
 
 | Field | Type | Constraints / Notes |
 |---|---|---|
-| `runs_bucket` | `string` | Enum: `"0-5"` \| `"6-10"` \| `"11-15"` \| `"16+"` |
-| `wicket_in_over` | `bool` | Optional bonus prediction (`true`/`false`/`null`) |
+| `innings` | `int` | Active match innings (`1` or `2`) |
+| `over` | `int` | 1-indexed over (`1..max_overs`) matching `matches.scoreboard.current_over` |
+| `bucket` | `string` | Ordered, non-overlapping enum: `"0-5"` \| `"6-10"` \| `"11+"` |
 | `status` | `string` | `"pending"` \| `"scored"` \| `"void"` |
-| `points_awarded` | `int` | Scoring: `+10` exact `runs_bucket`, `+5` correct `wicket_in_over` (if provided) |
+| `actual_runs` | `int` \| `null` | Total runs in the over across ALL deliveries (including wides, no-balls, byes, leg-byes) |
+| `actual_bucket` | `string` \| `null` | Bucket matching `actual_runs` |
+| `result` | `string` \| `null` | `"exact"` \| `"partial"` \| `"miss"` |
+| `points` | `int` | Exact bucket: **`10`**, adjacent bucket: **`3`**, incorrect bucket: **`0`** |
 
 **Locking & Idempotency Rules:**
-- Prediction for `over` is accepted only if `over > current_over`, OR (`over == current_over` and `legal_balls_in_current_over == 0` and no deliveries exist in `over`).
-- Scoring runs when the 6th legal delivery of `over` finishes (atomic transition `status: "pending" -> "scored"` prevents double-awarding).
-- Unique index ensures one submission per user per over per cycle.
+- Prediction for `(cycle, innings, over)` is accepted **only** before the first delivery attempt of that over: `over > current_over`, OR (`over == current_over` and `scoreboard.delivery_attempt_in_over == 0` and no ball document exists in `balls` for `(match_id, cycle, innings, over)`). Any wide or no-ball immediately locks the over.
+- Checked under the shared per-match `asyncio.Lock` and inside a MongoDB ACID transaction (on replica sets / Atlas).
+- Scoring runs atomically inside the same `record_ball` transaction when the 6th legal ball completes an over **or** when an innings ends on a final partial over. Unstarted future overs in an ended innings transition to `status: "void"`, `points: 0`.
+- Conditional state transition `status: "pending" -> "scored"` ensures retries, duplicate events, and startup reconciliation never award points twice.
 
 **Indexes:**
-- `{ match_id: 1, cycle: 1, over: 1, user_id: 1 }` — **`unique: true`**
-- `{ match_id: 1, cycle: 1, over: 1, status: 1 }` — fast settlement batch query
-- `{ match_id: 1, user_id: 1, created_at: -1 }` — user prediction history
+- `{ match_id: 1, cycle: 1, innings: 1, over: 1, user_id: 1 }` — **`unique: true`** (`uq_predictions_match_cycle_innings_over_user`)
+- `{ match_id: 1, cycle: 1, innings: 1, over: 1, status: 1 }` — (`idx_predictions_settlement_v2`)
+- `{ match_id: 1, user_id: 1, created_at: -1 }` — (`idx_predictions_user_history`)
+
+> Note: Existing pre-Phase 4 databases may still carry earlier Phase 2 index names (`uq_predictions_match_cycle_over_user`, `idx_predictions_settlement`, `idx_leaderboard_ranking`). Phase 4 uses distinct `_v2` / `innings` index names so startup index creation succeeds without `IndexOptionsConflict`.
 
 ---
 
 ### 2.5 `leaderboard`
 
-Materialized per-match rankings updated atomically when predictions are settled.
+Materialized **cumulative per-match** rankings across repeated simulator cycles, updated atomically in the same transaction as prediction settlement. (Individual predictions stay strictly isolated by `(match_id, cycle, innings, over, user_id)`.)
 
 ```json
 {
   "_id": "ObjectId('...')",
   "match_id": "demo",
   "user_id": "67668...",
-  "username": "CricketFan07",
-  "total_points": 35,
+  "display_name": "CricketFan07",
+  "total_points": 33,
   "correct_predictions": 3,
+  "partial_predictions": 1,
   "total_predictions": 5,
-  "streak": 2,
   "updated_at": "2026-12-21T10:42:00Z"
 }
 ```
 
-**Tie-breaking order for `GET /api/matches/{id}/leaderboard`:**
+**Deterministic tie-breaking order for `GET /api/matches/{id}/leaderboard`:**
 1. `total_points` DESC
 2. `correct_predictions` DESC
-3. `updated_at` ASC (earlier achiever ranks higher)
+3. `partial_predictions` DESC
+4. `total_predictions` ASC (fewer attempts wins tie)
+5. `updated_at` ASC (earlier achiever ranks higher)
+6. `display_name` ASC, `user_id` ASC
 
 **Indexes:**
-- `{ match_id: 1, user_id: 1 }` — **`unique: true`**
-- `{ match_id: 1, total_points: -1, correct_predictions: -1, updated_at: 1 }` — instant ranked read
+- `{ match_id: 1, user_id: 1 }` — **`unique: true`** (`uq_leaderboard_match_user`)
+- `{ match_id: 1, total_points: -1, correct_predictions: -1, partial_predictions: -1, total_predictions: 1, updated_at: 1 }` — (`idx_leaderboard_ranking_v2`)
 
 ---
 

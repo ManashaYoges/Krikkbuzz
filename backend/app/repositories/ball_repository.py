@@ -53,6 +53,51 @@ class BallRepository:
         docs.reverse()
         return docs
 
+    async def has_delivery_in_over(
+        self,
+        match_id: str,
+        cycle: int,
+        innings: int,
+        over: int,
+        *,
+        session: Any = None,
+    ) -> bool:
+        """Return True if ANY delivery attempt (including wide/no-ball) exists in the over."""
+        doc = await self._collection.find_one(
+            {
+                "match_id": match_id,
+                "cycle": cycle,
+                "innings": innings,
+                "over": over,
+            },
+            session=session,
+        )
+        return doc is not None
+
+    async def get_balls_for_over(
+        self,
+        match_id: str,
+        cycle: int,
+        innings: int,
+        over: int,
+        *,
+        session: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Return all deliveries (legal and illegal extras) for a specific over ascending."""
+        cursor = (
+            self._collection.find(
+                {
+                    "match_id": match_id,
+                    "cycle": cycle,
+                    "innings": innings,
+                    "over": over,
+                },
+                session=session,
+            )
+            .sort([("seq", ASCENDING)])
+        )
+        return await cursor.to_list(length=500)
+
     async def get_balls_for_cycle(
         self,
         match_id: str,

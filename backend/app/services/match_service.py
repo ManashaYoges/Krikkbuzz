@@ -156,13 +156,23 @@ class MatchService:
         ball_repo: BallRepository,
         ws_manager: ConnectionManager | None = None,
         client: Any = None,
+        prediction_service: Any = None,
     ) -> None:
         self._match_repo = match_repo
         self._ball_repo = ball_repo
         self._ws_manager = ws_manager
         self._client = client if client is not None else self._infer_client(match_repo)
+        self._prediction_service = prediction_service
         self._transactions_supported: bool | None = None
         self._match_locks: dict[str, asyncio.Lock] = {}
+
+    async def supports_transactions(self) -> bool:
+        """Public wrapper returning whether MongoDB supports multi-document ACID txns."""
+        return await self._supports_transactions()
+
+    def lock_for(self, match_id: str) -> asyncio.Lock:
+        """Return the shared per-match ``asyncio.Lock`` (also used by PredictionService)."""
+        return self._lock_for(match_id)
 
     @staticmethod
     def _infer_client(match_repo: MatchRepository) -> Any:
@@ -477,7 +487,7 @@ class MatchService:
         rng: random.Random | None,
         session: Any = None,
         use_transaction: bool = False,
-    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
         """Compute and persist one delivery (atomically inside ``session`` when provided)."""
         match_doc = await self._match_repo.find_by_id(match_id, session=session)
         if match_doc is None:
@@ -590,6 +600,33 @@ class MatchService:
                 "created_at": now,
             }
             persisted_ball = await self._ball_repo.insert_ball(ball_doc, session=session)
+
+            # Settle predictions atomically inside the SAME transaction when an over completes
+            # or an innings ends (including final partial overs).
+            settlement_summary: dict[str, Any] | None = None
+            if self._prediction_service is not None:
+                ball_over = int(app_result.ball_fields["over"])
+                ball_in_over = int(app_result.ball_fields["ball_in_over"])
+                over_finished = bool(app_result.ball_fields["is_legal"]) and ball_in_over == 6
+                if over_finished or app_result.innings_completed:
+                    settlement_summary = await self._prediction_service.settle_over_in_session(
+                        match_id,
+                        current_cycle,
+                        current_innings,
+                        ball_over,
+                        session=session,
+                        scored_at=now,
+                    )
+                if app_result.innings_completed:
+                    await self._prediction_service.void_unstarted_overs_in_session(
+                        match_id,
+                        current_cycle,
+                        current_innings,
+                        ball_over,
+                        session=session,
+                        scored_at=now,
+                    )
+
             if cycle_reset_data is not None:
                 logger.info(
                     "Demo match '%s' rolled over: cycle %d -> %d (innings %d -> %d, reason=%s, seq=%d)",
@@ -601,7 +638,7 @@ class MatchService:
                     app_result.completion_reason,
                     seq,
                 )
-            return persisted_ball, cycle_reset_data
+            return persisted_ball, cycle_reset_data, settlement_summary
 
         # Non-transactional fallback for standalone MongoDB deployments (no replica set).
         updated_seq_doc = await self._match_repo.allocate_next_seq(match_id, now)
@@ -682,7 +719,32 @@ class MatchService:
             updated_at=now,
             previous_innings=next_previous_innings,
         )
-        return persisted_ball, cycle_reset_data
+
+        settlement_summary = None
+        if self._prediction_service is not None:
+            ball_over = int(app_result.ball_fields["over"])
+            ball_in_over = int(app_result.ball_fields["ball_in_over"])
+            over_finished = bool(app_result.ball_fields["is_legal"]) and ball_in_over == 6
+            if over_finished or app_result.innings_completed:
+                settlement_summary = await self._prediction_service.settle_over_in_session(
+                    match_id,
+                    current_cycle,
+                    current_innings,
+                    ball_over,
+                    session=None,
+                    scored_at=now,
+                )
+            if app_result.innings_completed:
+                await self._prediction_service.void_unstarted_overs_in_session(
+                    match_id,
+                    current_cycle,
+                    current_innings,
+                    ball_over,
+                    session=None,
+                    scored_at=now,
+                )
+
+        return persisted_ball, cycle_reset_data, settlement_summary
 
     async def record_ball(
         self,
@@ -696,7 +758,9 @@ class MatchService:
         async with self._lock_for(match_id):
             if await self._supports_transactions():
                 async with await self._client.start_session() as session:
-                    async def _txn_body(active_session: Any) -> tuple[dict[str, Any], dict[str, Any] | None]:
+                    async def _txn_body(
+                        active_session: Any,
+                    ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
                         return await self._persist_delivery_attempt(
                             match_id,
                             request,
@@ -706,13 +770,13 @@ class MatchService:
                             use_transaction=True,
                         )
 
-                    persisted_ball, cycle_reset_data = await session.with_transaction(
+                    persisted_ball, cycle_reset_data, settlement_summary = await session.with_transaction(
                         _txn_body,
                         read_concern=ReadConcern("snapshot"),
                         write_concern=WriteConcern("majority"),
                     )
             else:
-                persisted_ball, cycle_reset_data = await self._persist_delivery_attempt(
+                persisted_ball, cycle_reset_data, settlement_summary = await self._persist_delivery_attempt(
                     match_id,
                     request,
                     source=source,
@@ -736,9 +800,11 @@ class MatchService:
                     logger.warning(
                         "WebSocket broadcast failed for match '%s' seq=%d: %s",
                         match_id,
-                        seq,
+                        ball_public.seq,
                         type(exc).__name__,
                     )
+                if settlement_summary is not None and self._prediction_service is not None:
+                    await self._prediction_service.broadcast_settlement(match_id, settlement_summary)
 
         return SimulateBallResponse(
             match_id=match_id,

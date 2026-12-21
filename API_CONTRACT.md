@@ -237,24 +237,28 @@ Full event catalog, framing, replay algorithm, and heartbeat rules are defined i
 
 **Auth:** Required (`fan` or `admin`)
 
-**Request Body:**
+**Over-numbering convention:** `over` is **1-indexed** (`1..max_overs`, matching `scoreboard.current_over` from the match engine).
+
+**Request Body** (`extra="forbid"` — client-supplied `user_id`, `cycle`, `actual_runs`, `points`, or `status` are rejected with HTTP `422`):
 ```json
 {
+  "innings": 1,
   "over": 4,
-  "runs_bucket": "6-10",
-  "wicket_in_over": false
+  "bucket": "6-10"
 }
 ```
 
 Validation:
-- `over`: int `1..max_overs`
-- `runs_bucket`: `"0-5"` | `"6-10"` | `"11-15"` | `"16+"`
-- `wicket_in_over`: optional `bool` (`null` if omitted)
+- `innings`: `1` or `2` (must match the match's active `innings`, else `409`)
+- `over`: int `1..max_overs` (`422` otherwise)
+- `bucket`: `"0-5"` | `"6-10"` | `"11+"` (ordered, non-overlapping)
 
-**Server Locking Rules:**
-- Prediction targets the match's **active `cycle`**.
-- Rejected with `400` (`PREDICTION_OVER_LOCKED`) if the over has already started or completed (i.e., any delivery exists in `(cycle, over)` or `over < current_over`).
-- Rejected with `409` (`PREDICTION_DUPLICATE`) if the user already submitted a prediction for `(match_id, cycle, over)`.
+**Server Locking Rules (enforced under shared per-match lock + MongoDB ACID txn):**
+- Prediction targets the match's authoritative **active `cycle`** (never client-supplied).
+- Rejected with `409` (`PREDICTION_INNINGS_LOCKED`) if `innings != match.innings`.
+- Rejected with `409` (`PREDICTION_OVER_LOCKED`) if `over < current_over`, OR if `over == current_over` and any delivery attempt has started the over (`delivery_attempt_in_over > 0` or any ball exists in `balls` for `(match_id, cycle, innings, over)` — **wides and no-balls lock the over immediately**).
+- Rejected with `409` (`PREDICTION_DUPLICATE`) if the user already submitted a prediction for `(match_id, cycle, innings, over)`.
+- Rejected with `404` (`MATCH_NOT_FOUND`) for an unknown match, `401` when unauthenticated, `422` for invalid payloads.
 
 **Response `201 Created`:**
 ```json
@@ -263,51 +267,70 @@ Validation:
     "id": "67669...",
     "match_id": "demo",
     "cycle": 1,
+    "innings": 1,
     "over": 4,
     "user_id": "67668...",
-    "username": "CricketFan07",
-    "runs_bucket": "6-10",
-    "wicket_in_over": false,
+    "display_name": "CricketFan07",
+    "bucket": "6-10",
     "status": "pending",
-    "points_awarded": 0,
-    "created_at": "2026-12-21T10:35:20Z"
+    "actual_runs": null,
+    "actual_bucket": null,
+    "result": null,
+    "points": 0,
+    "created_at": "2026-12-21T10:35:20Z",
+    "scored_at": null
   }
 }
 ```
 
-**Scoring Rules (applied automatically at end of over):**
-- Exact `runs_bucket` match: **+10 points**
-- Correct `wicket_in_over` prediction (when non-null): **+5 points**
+**Scoring Rules (applied atomically at end of over, or on innings end for the final partial over):**
+- `actual_runs` = sum of `runs_total` across ALL persisted deliveries in the over (including wides, no-balls, byes, leg-byes).
+- Ordered buckets: `0-5` → `6-10` → `11+`.
+- Exact bucket: **+10 points** (`result: "exact"`)
+- Adjacent bucket: **+3 points** (`result: "partial"`)
+- Incorrect bucket: **0 points** (`result: "miss"`)
+- Unstarted future overs when an innings ends early are transitioned to `status: "void"`, `points: 0`.
 
 ---
 
 ## 8. `GET /api/matches/{id}/leaderboard`
 
 **Auth:** Public  
+**Scope:** **Cumulative per `match_id`** across repeated simulator cycles (individual predictions stay scoped to `(match_id, cycle, innings, over, user_id)`).  
 **Query Parameters:**
 - `limit` (int, optional, default `20`, max `100`)
+
+**Tie-breaking order (deterministic):**
+1. `total_points` DESC
+2. `correct_predictions` DESC
+3. `partial_predictions` DESC
+4. `total_predictions` ASC
+5. `updated_at` ASC
+6. `display_name` ASC, `user_id` ASC
 
 **Response `200 OK`:**
 ```json
 {
   "match_id": "demo",
+  "scope": "cumulative_match",
   "cycle": 1,
   "updated_at": "2026-12-21T10:42:00Z",
   "entries": [
     {
       "rank": 1,
       "user_id": "67668...",
-      "username": "CricketFan07",
-      "total_points": 35,
+      "display_name": "CricketFan07",
+      "total_points": 33,
       "correct_predictions": 3,
+      "partial_predictions": 1,
       "total_predictions": 5,
-      "streak": 2
+      "updated_at": "2026-12-21T10:42:00Z"
     }
   ]
 }
 ```
 
-**Errors:** `404` match not found.
+**Errors:** `404` match not found. Privacy: never exposes email, password hash, JWT, or role.
 
 ---
 

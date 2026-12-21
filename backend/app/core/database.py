@@ -84,13 +84,25 @@ async def ensure_indexes(db: Any) -> None:
 
     # predictions
     await db.predictions.create_index(
-        [("match_id", ASCENDING), ("cycle", ASCENDING), ("over", ASCENDING), ("user_id", ASCENDING)],
+        [
+            ("match_id", ASCENDING),
+            ("cycle", ASCENDING),
+            ("innings", ASCENDING),
+            ("over", ASCENDING),
+            ("user_id", ASCENDING),
+        ],
         unique=True,
-        name="uq_predictions_match_cycle_over_user",
+        name="uq_predictions_match_cycle_innings_over_user",
     )
     await db.predictions.create_index(
-        [("match_id", ASCENDING), ("cycle", ASCENDING), ("over", ASCENDING), ("status", ASCENDING)],
-        name="idx_predictions_settlement",
+        [
+            ("match_id", ASCENDING),
+            ("cycle", ASCENDING),
+            ("innings", ASCENDING),
+            ("over", ASCENDING),
+            ("status", ASCENDING),
+        ],
+        name="idx_predictions_settlement_v2",
     )
     await db.predictions.create_index(
         [("match_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)],
@@ -108,9 +120,11 @@ async def ensure_indexes(db: Any) -> None:
             ("match_id", ASCENDING),
             ("total_points", DESCENDING),
             ("correct_predictions", DESCENDING),
+            ("partial_predictions", DESCENDING),
+            ("total_predictions", ASCENDING),
             ("updated_at", ASCENDING),
         ],
-        name="idx_leaderboard_ranking",
+        name="idx_leaderboard_ranking_v2",
     )
 
     # chat_messages

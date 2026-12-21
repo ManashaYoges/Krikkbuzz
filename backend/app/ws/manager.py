@@ -334,6 +334,40 @@ class ConnectionManager:
                 ),
             )
 
+    async def broadcast_prediction_settled(
+        self,
+        match_id: str,
+        summary: dict[str, Any],
+    ) -> None:
+        """Broadcast an over settlement summary after predictions commit."""
+        await self.broadcast(
+            match_id,
+            build_ws_event(
+                event_type="prediction_settled",
+                match_id=match_id,
+                seq=None,
+                replayed=False,
+                data=summary,
+            ),
+        )
+
+    async def broadcast_leaderboard_update(
+        self,
+        match_id: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """Broadcast updated public leaderboard rankings after settlement."""
+        await self.broadcast(
+            match_id,
+            build_ws_event(
+                event_type="leaderboard_update",
+                match_id=match_id,
+                seq=None,
+                replayed=False,
+                data=payload,
+            ),
+        )
+
     async def close_all(self) -> None:
         """Gracefully close all active WebSocket connections during app shutdown."""
         async with self._rooms_lock:

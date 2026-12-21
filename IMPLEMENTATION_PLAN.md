@@ -49,17 +49,17 @@ A controlled, verifiable rollout covering **M1–M7**. Each phase ends with expl
   - Integration test: disconnect at `seq=N`, emit 5 balls, reconnect with `since=N` → all 5 balls received once in strict order.
   - Admin vs fan RBAC test on `/simulate` (401 unauth, 403 fan, 201 admin).
 
-### Phase 4 — Over-Based Predictions, Locking, Scoring & Leaderboard (M4)
-- Implement `repositories/prediction_repository.py`, `repositories/leaderboard_repository.py`.
-- Implement `services/prediction_service.py`:
-  - Lock check against current match `cycle`/`over`/deliveries
-  - Idempotent atomic settlement (`pending -> scored`) triggered on 6th legal ball of each over
-  - Atomic `$inc` leaderboard upsert + `prediction_settled` & `leaderboard_update` WS broadcasts
-  - Void unsettled predictions on cycle rollover (e.g., all-out before over 20)
-- Wire routes:
-  - `POST /api/matches/{id}/predictions`
-  - `GET /api/matches/{id}/leaderboard`
-- **Verification**: Test open vs locked over (400), duplicate submission (409), accurate scoring math, double-score idempotency, tie-breaking order.
+### Phase 4 — Over-Based Predictions, Locking, Scoring & Leaderboard (M4) *(Completed)*
+- Implemented `models/prediction.py`, `repositories/prediction_repository.py`, `repositories/leaderboard_repository.py`.
+- Implemented `services/prediction_service.py`:
+  - Shared per-match lock + MongoDB ACID txn checking both `delivery_attempt_in_over` and persisted `balls` (wides/no-balls lock immediately; HTTP `409` on locked/duplicate).
+  - Non-overlapping ordered buckets `0-5 → 6-10 → 11+` scored `10` (exact) / `3` (adjacent) / `0` (miss) over ALL deliveries including extras.
+  - Idempotent conditional transition (`pending -> scored`) + atomic cumulative leaderboard upsert inside the `record_ball` transaction, covering both 6th legal balls and final partial overs when an innings ends; future unstarted overs voided (`status: "void"`).
+  - Startup reconciliation (`reconcile_pending_predictions`) + `prediction_settled` / `leaderboard_update` WS broadcasts after commit.
+- Wired routes:
+  - `POST /api/matches/{id}/predictions` (auth required)
+  - `GET /api/matches/{id}/leaderboard` (public, cumulative per match, deterministic tie-breaking, no private fields)
+- **Verification**: Tests covering creation/validation, wide/no-ball locking, race serialization, 10/3/0 scoring boundaries, extras, partial overs, idempotency, tie-breaking, privacy, restart persistence, and real Atlas ACID transaction rollback.
 
 ### Phase 5 — Realtime Fan Chat, Rate Limiting & AI Moderation (M5)
 - Implement `services/ai_service.py` (base async `google-genai` client with timeouts & JSON parsing).

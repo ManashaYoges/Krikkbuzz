@@ -51,13 +51,13 @@ async def test_ensure_indexes_creates_all_required_indexes(fake_db: FakeDatabase
     assert "idx_balls_match_created" in ball_indexes
 
     pred_indexes = {idx["name"]: idx for idx in fake_db.predictions.indexes}
-    assert pred_indexes["uq_predictions_match_cycle_over_user"]["unique"] is True
-    assert "idx_predictions_settlement" in pred_indexes
+    assert pred_indexes["uq_predictions_match_cycle_innings_over_user"]["unique"] is True
+    assert "idx_predictions_settlement_v2" in pred_indexes
     assert "idx_predictions_user_history" in pred_indexes
 
     lb_indexes = {idx["name"]: idx for idx in fake_db.leaderboard.indexes}
     assert lb_indexes["uq_leaderboard_match_user"]["unique"] is True
-    assert "idx_leaderboard_ranking" in lb_indexes
+    assert "idx_leaderboard_ranking_v2" in lb_indexes
 
     chat_indexes = {idx["name"]: idx for idx in fake_db.chat_messages.indexes}
     assert "idx_chat_match_created" in chat_indexes

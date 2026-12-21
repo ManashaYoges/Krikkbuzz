@@ -24,8 +24,11 @@ from app.core.seed import seed_admin_user
 from app.main import create_app
 from app.models.auth import UserPublic
 from app.repositories.ball_repository import BallRepository
+from app.repositories.leaderboard_repository import LeaderboardRepository
 from app.repositories.match_repository import MatchRepository
+from app.repositories.prediction_repository import PredictionRepository
 from app.services.match_service import MatchService
+from app.services.prediction_service import PredictionService
 from app.ws.manager import ConnectionManager
 
 
@@ -70,7 +73,10 @@ def _matches_query(doc: dict[str, Any], query: dict[str, Any]) -> bool:
     return True
 
 
-def _apply_update(doc: dict[str, Any], update: dict[str, Any]) -> None:
+def _apply_update(doc: dict[str, Any], update: dict[str, Any], *, is_insert: bool = False) -> None:
+    if is_insert and "$setOnInsert" in update:
+        for key, val in update["$setOnInsert"].items():
+            doc[key] = deepcopy(val)
     if "$inc" in update:
         for key, delta in update["$inc"].items():
             doc[key] = doc.get(key, 0) + delta
@@ -193,7 +199,7 @@ class FakeCollection:
                 return deepcopy(doc)
         return None
 
-    def find(self, query: dict[str, Any]) -> FakeCursor:
+    def find(self, query: dict[str, Any], **kwargs: Any) -> FakeCursor:
         matched = [doc for doc in self._docs if _matches_query(doc, query)]
         return FakeCursor(matched)
 
@@ -227,11 +233,31 @@ class FakeCollection:
                 return deepcopy(doc) if return_document == ReturnDocument.AFTER else before
         return None
 
-    async def update_one(self, query: dict[str, Any], update: dict[str, Any], **kwargs: Any) -> _UpdateResult:
+    async def update_one(
+        self,
+        query: dict[str, Any],
+        update: dict[str, Any],
+        *,
+        upsert: bool = False,
+        **kwargs: Any,
+    ) -> _UpdateResult:
         for doc in self._docs:
             if _matches_query(doc, query):
-                _apply_update(doc, update)
+                _apply_update(doc, update, is_insert=False)
                 return _UpdateResult(matched_count=1, modified_count=1)
+        if upsert:
+            new_doc: dict[str, Any] = {
+                k: deepcopy(v) for k, v in query.items() if not isinstance(v, dict)
+            }
+            new_doc.setdefault("_id", ObjectId())
+            _apply_update(new_doc, update, is_insert=True)
+            for field_tuple in self._unique_fields:
+                new_key = tuple(new_doc.get(f) for f in field_tuple)
+                for existing in self._docs:
+                    if new_key == tuple(existing.get(f) for f in field_tuple):
+                        raise DuplicateKeyError(f"Duplicate key on {self.name}: {field_tuple}")
+            self._docs.append(new_doc)
+            return _UpdateResult(matched_count=0, modified_count=1)
         return _UpdateResult(matched_count=0, modified_count=0)
 
 
@@ -329,9 +355,28 @@ async def app(test_settings: Settings, fake_db: FakeDatabase):
     await db_manager.connect()
     await ensure_indexes(fake_db)
     await seed_admin_user(fake_db, test_settings)
-    match_service = MatchService(MatchRepository(fake_db), BallRepository(fake_db), ws_manager=ws_manager)
+    match_repo = MatchRepository(fake_db)
+    ball_repo = BallRepository(fake_db)
+    prediction_service = PredictionService(
+        match_repo,
+        ball_repo,
+        PredictionRepository(fake_db),
+        LeaderboardRepository(fake_db),
+        ws_manager=ws_manager,
+        client=fake_db.client,
+    )
+    match_service = MatchService(
+        match_repo,
+        ball_repo,
+        ws_manager=ws_manager,
+        client=fake_db.client,
+        prediction_service=prediction_service,
+    )
+    prediction_service.bind_match_service(match_service)
     await match_service.ensure_demo_match()
+    await prediction_service.reconcile_pending_predictions("demo")
     application.state.match_service = match_service
+    application.state.prediction_service = prediction_service
     yield application
     await ws_manager.close_all()
     await db_manager.close()

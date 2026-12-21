@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes.auth import router as auth_router
 from app.api.routes.health import router as health_router
 from app.api.routes.matches import router as matches_router
+from app.api.routes.predictions import router as predictions_router
 from app.api.routes.ws import router as ws_router
 from app.core.config import Settings, get_settings
 from app.core.database import DatabaseManager, create_db_manager, ensure_indexes
@@ -17,8 +18,11 @@ from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.seed import seed_admin_user
 from app.repositories.ball_repository import BallRepository
+from app.repositories.leaderboard_repository import LeaderboardRepository
 from app.repositories.match_repository import MatchRepository
+from app.repositories.prediction_repository import PredictionRepository
 from app.services.match_service import MatchService
+from app.services.prediction_service import PredictionService
 from app.services.simulator_service import DemoSimulatorService
 from app.ws.manager import ConnectionManager
 
@@ -45,24 +49,38 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("Starting %s in %s mode", settings.APP_NAME, settings.APP_ENV)
         db = await db_manager.connect()
-        match_service = MatchService(
-            MatchRepository(db),
-            BallRepository(db),
+        match_repo = MatchRepository(db)
+        ball_repo = BallRepository(db)
+        prediction_service = PredictionService(
+            match_repo,
+            ball_repo,
+            PredictionRepository(db),
+            LeaderboardRepository(db),
             ws_manager=ws_manager,
             client=db_manager.client,
         )
+        match_service = MatchService(
+            match_repo,
+            ball_repo,
+            ws_manager=ws_manager,
+            client=db_manager.client,
+            prediction_service=prediction_service,
+        )
+        prediction_service.bind_match_service(match_service)
         simulator = DemoSimulatorService(
             match_service,
             interval_seconds=settings.SIMULATOR_INTERVAL_SECONDS,
             on_status_change=_set_simulator_running,
         )
         app.state.match_service = match_service
+        app.state.prediction_service = prediction_service
         app.state.simulator = simulator
 
         if await db_manager.ping():
             await ensure_indexes(db)
             await seed_admin_user(db, settings)
             await match_service.ensure_demo_match()
+            await prediction_service.reconcile_pending_predictions("demo")
             if auto_simulate:
                 await simulator.start()
         else:
@@ -79,8 +97,8 @@ def create_app(
 
     app = FastAPI(
         title="Krikbuzz Live API",
-        version="0.3.0",
-        description="Real-time cricket match centre backend (Phase 3: Match Engine, Simulator & WS Replay).",
+        version="0.4.0",
+        description="Real-time cricket match centre backend (Phase 4: Match Engine, Live WS, Predictions & Leaderboard).",
         lifespan=lifespan,
     )
 
@@ -89,6 +107,7 @@ def create_app(
     app.state.ws_manager = ws_manager
     app.state.simulator_running = False
     app.state.match_service = None
+    app.state.prediction_service = None
     app.state.simulator = None
 
     app.add_middleware(
@@ -101,10 +120,11 @@ def create_app(
 
     register_exception_handlers(app)
 
-    # Phase 2 & 3 routers
+    # Phase 2, 3 & 4 routers
     app.include_router(health_router)
     app.include_router(auth_router)
     app.include_router(matches_router)
+    app.include_router(predictions_router)
     app.include_router(ws_router)
 
     return app
