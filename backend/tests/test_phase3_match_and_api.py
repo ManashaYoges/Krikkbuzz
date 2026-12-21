@@ -584,3 +584,71 @@ async def test_rest_api_contract_required_fields(app) -> None:
         assert b_latest["latest_seq"] == 1
         assert b_latest["balls"] == []
         assert b_latest["has_more"] is False
+
+
+# --- Crash-Safe Atomic Delivery Transaction Tests ---
+
+
+async def test_transaction_rollback_prevents_sequence_gap_and_broadcast_on_failure(
+    fake_db: FakeDatabase,
+) -> None:
+    """If ball insertion fails after matches update inside txn, everything rolls back cleanly."""
+    from app.ws.manager import ConnectionManager
+
+    ws_spy = ConnectionManager()
+    broadcasted: list[dict] = []
+
+    async def spy_broadcast_ball(match_id: str, ball: dict, *, cycle_reset_data=None) -> None:
+        broadcasted.append({"match_id": match_id, "seq": ball["seq"]})
+
+    ws_spy.broadcast_ball = spy_broadcast_ball  # type: ignore[method-assign]
+
+    ball_repo = BallRepository(fake_db)
+    service = MatchService(MatchRepository(fake_db), ball_repo, ws_manager=ws_spy)
+    await service.ensure_demo_match()
+
+    # Record delivery seq=1 normally
+    r1 = await service.record_ball("demo", SimulateBallRequest(event_type="four"))
+    assert r1.ball.seq == 1
+    assert len(broadcasted) == 1
+
+    # Simulate crash/error RIGHT AFTER commit_ball_state ran inside txn, BEFORE insert_ball commits
+    original_insert = ball_repo.insert_ball
+
+    async def failing_insert(document: dict, *, session=None):
+        raise RuntimeError("Simulated crash before ball insert commit")
+
+    ball_repo.insert_ball = failing_insert  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="Simulated crash"):
+        await service.record_ball("demo", SimulateBallRequest(event_type="six"))
+
+    # Atomic rollback: last_seq, scoreboard, balls, and WS broadcasts are ALL untouched!
+    match_after_fail = await service.get_match("demo")
+    assert match_after_fail.last_seq == 1
+    assert match_after_fail.scoreboard.runs == 4
+    assert match_after_fail.scoreboard.sixes == 0
+    assert [b.seq for b in (await service.get_balls_since("demo", since=0)).balls] == [1]
+    assert len(broadcasted) == 1
+
+    # Restore insert_ball -> next delivery gets seq=2 with ZERO gap!
+    ball_repo.insert_ball = original_insert  # type: ignore[method-assign]
+    r2 = await service.record_ball("demo", SimulateBallRequest(event_type="run", runs_batter=2))
+    assert r2.ball.seq == 2
+    match_after_ok = await service.get_match("demo")
+    assert match_after_ok.last_seq == 2
+    assert match_after_ok.scoreboard.runs == 6
+    assert [b.seq for b in (await service.get_balls_since("demo", since=0)).balls] == [1, 2]
+    assert [e["seq"] for e in broadcasted] == [1, 2]
+
+
+async def test_standalone_mongo_fallback_persists_when_no_replica_set() -> None:
+    standalone_db = FakeDatabase(ping_ok=True, replica_set=False)
+    service = MatchService(MatchRepository(standalone_db), BallRepository(standalone_db))
+    await service.ensure_demo_match()
+    assert await service._supports_transactions() is False
+
+    r1 = await service.record_ball("demo", SimulateBallRequest(event_type="four"))
+    r2 = await service.record_ball("demo", SimulateBallRequest(event_type="six"))
+    assert [r1.ball.seq, r2.ball.seq] == [1, 2]
+    m = await service.get_match("demo")
+    assert m.last_seq == 2 and m.scoreboard.runs == 10

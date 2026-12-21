@@ -45,7 +45,12 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("Starting %s in %s mode", settings.APP_NAME, settings.APP_ENV)
         db = await db_manager.connect()
-        match_service = MatchService(MatchRepository(db), BallRepository(db), ws_manager=ws_manager)
+        match_service = MatchService(
+            MatchRepository(db),
+            BallRepository(db),
+            ws_manager=ws_manager,
+            client=db_manager.client,
+        )
         simulator = DemoSimulatorService(
             match_service,
             interval_seconds=settings.SIMULATOR_INTERVAL_SECONDS,

@@ -108,11 +108,68 @@ class FakeCursor:
         return [deepcopy(doc) for doc in results]
 
 
+class FakeSession:
+    """Minimal async session double providing snapshot/rollback ACID transactions."""
+
+    def __init__(self, db: FakeDatabase) -> None:
+        self._db = db
+        self._snapshots: dict[str, list[dict[str, Any]]] | None = None
+
+    async def __aenter__(self) -> FakeSession:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        if self._snapshots is not None:
+            # Uncommitted transaction rolls back on context exit.
+            self._rollback()
+        return False
+
+    def _snapshot(self) -> dict[str, list[dict[str, Any]]]:
+        return {
+            name: deepcopy(getattr(self._db, name)._docs)
+            for name in ("users", "matches", "balls", "predictions", "leaderboard", "chat_messages")
+        }
+
+    def _rollback(self) -> None:
+        if self._snapshots is not None:
+            for name, docs in self._snapshots.items():
+                getattr(self._db, name)._docs = deepcopy(docs)
+            self._snapshots = None
+
+    async def with_transaction(
+        self,
+        callback: Any,
+        *,
+        read_concern: Any = None,
+        write_concern: Any = None,
+    ) -> Any:
+        self._snapshots = self._snapshot()
+        try:
+            result = await callback(self)
+        except BaseException:
+            self._rollback()
+            raise
+        # Commit succeeds atomically: discard rollback snapshot.
+        self._snapshots = None
+        return result
+
+
+class FakeClient:
+    """Minimal async MongoDB client double supporting ``start_session()``."""
+
+    def __init__(self, db: FakeDatabase) -> None:
+        self._db = db
+
+    async def start_session(self) -> FakeSession:
+        return FakeSession(self._db)
+
+
 class FakeCollection:
     """Minimal async MongoDB collection double supporting Phase 2 & 3 operations."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, database: FakeDatabase | None = None) -> None:
         self.name = name
+        self.database = database
         self._docs: list[dict[str, Any]] = []
         self.indexes: list[dict[str, Any]] = []
         self._unique_fields: list[tuple[str, ...]] = [("_id",)]
@@ -130,7 +187,7 @@ class FakeCollection:
                 self._unique_fields.append(field_tuple)
         return spec["name"] or "_".join(k for k, _ in keys)
 
-    async def find_one(self, query: dict[str, Any]) -> dict[str, Any] | None:
+    async def find_one(self, query: dict[str, Any], **kwargs: Any) -> dict[str, Any] | None:
         for doc in self._docs:
             if _matches_query(doc, query):
                 return deepcopy(doc)
@@ -140,7 +197,7 @@ class FakeCollection:
         matched = [doc for doc in self._docs if _matches_query(doc, query)]
         return FakeCursor(matched)
 
-    async def insert_one(self, document: dict[str, Any]) -> _InsertResult:
+    async def insert_one(self, document: dict[str, Any], **kwargs: Any) -> _InsertResult:
         doc = deepcopy(document)
         if "_id" not in doc:
             doc["_id"] = ObjectId()
@@ -161,6 +218,7 @@ class FakeCollection:
         update: dict[str, Any],
         *,
         return_document: Any = ReturnDocument.BEFORE,
+        **kwargs: Any,
     ) -> dict[str, Any] | None:
         for doc in self._docs:
             if _matches_query(doc, query):
@@ -169,7 +227,7 @@ class FakeCollection:
                 return deepcopy(doc) if return_document == ReturnDocument.AFTER else before
         return None
 
-    async def update_one(self, query: dict[str, Any], update: dict[str, Any]) -> _UpdateResult:
+    async def update_one(self, query: dict[str, Any], update: dict[str, Any], **kwargs: Any) -> _UpdateResult:
         for doc in self._docs:
             if _matches_query(doc, query):
                 _apply_update(doc, update)
@@ -180,20 +238,26 @@ class FakeCollection:
 class FakeDatabase:
     """Minimal async database double exposing collections used by ensure_indexes."""
 
-    def __init__(self, *, ping_ok: bool = True) -> None:
+    def __init__(self, *, ping_ok: bool = True, replica_set: bool = True) -> None:
         self.ping_ok = ping_ok
-        self.users = FakeCollection("users")
-        self.matches = FakeCollection("matches")
-        self.balls = FakeCollection("balls")
-        self.predictions = FakeCollection("predictions")
-        self.leaderboard = FakeCollection("leaderboard")
-        self.chat_messages = FakeCollection("chat_messages")
+        self.replica_set = replica_set
+        self.client = FakeClient(self)
+        self.users = FakeCollection("users", self)
+        self.matches = FakeCollection("matches", self)
+        self.balls = FakeCollection("balls", self)
+        self.predictions = FakeCollection("predictions", self)
+        self.leaderboard = FakeCollection("leaderboard", self)
+        self.chat_messages = FakeCollection("chat_messages", self)
 
-    async def command(self, name: str) -> dict[str, int]:
+    async def command(self, name: str) -> dict[str, Any]:
         if name == "ping":
             if not self.ping_ok:
                 raise ConnectionError("Simulated MongoDB outage")
             return {"ok": 1}
+        if name == "hello":
+            if self.replica_set:
+                return {"ok": 1, "setName": "fake-rs", "isWritablePrimary": True}
+            return {"ok": 1, "isWritablePrimary": True}
         raise NotImplementedError(name)
 
 

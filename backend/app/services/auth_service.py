@@ -31,10 +31,11 @@ class AuthService:
             )
 
         password_hash = hash_password(payload.password)
+        display_name = payload.name or payload.username or ""
         try:
             user_doc = await self._users.create_user(
                 email=payload.email,
-                username=payload.username,
+                username=display_name,
                 password_hash=password_hash,
                 role="fan",
             )
@@ -67,6 +68,7 @@ class AuthService:
             id=str(user_doc["_id"]),
             email=user_doc["email"],
             username=user_doc["username"],
+            name=user_doc["username"],
             role=user_doc["role"],
         )
         token, expires_in = create_access_token(
@@ -77,6 +79,7 @@ class AuthService:
             settings=self._settings,
         )
         return AuthResponse(
+            token=token,
             access_token=token,
             token_type="bearer",
             expires_in=expires_in,

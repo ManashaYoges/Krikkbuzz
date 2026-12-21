@@ -354,3 +354,103 @@ async def test_seeded_admin_login_and_authorization_idempotent(
         assert admin_resp.status_code == 200
         assert admin_resp.json()["ok"] is True
         assert admin_resp.json()["role"] == "admin"
+
+
+# --- Official Competition Auth Contract Tests ---
+
+
+async def test_official_competition_signup_login_name_and_token_contract(
+    app, fake_db: FakeDatabase
+) -> None:
+    """Verify official {email, password, name} -> {token, user: {name}} contract."""
+    async with _client(app) as client:
+        signup_resp = await client.post(
+            "/api/auth/signup",
+            json={
+                "email": "official@example.com",
+                "password": "StrongPassword!123",
+                "name": "MS Dhoni",
+            },
+        )
+        assert signup_resp.status_code == 201
+        s_body = signup_resp.json()
+        assert isinstance(s_body["token"], str) and len(s_body["token"]) > 20
+        assert s_body["token"] == s_body["access_token"]
+        assert s_body["token_type"] == "bearer"
+        assert s_body["user"]["name"] == "MS Dhoni"
+        assert s_body["user"]["username"] == "MS Dhoni"
+        assert s_body["user"]["email"] == "official@example.com"
+        assert s_body["user"]["role"] == "fan"
+        assert "password_hash" not in s_body["user"]
+
+        login_resp = await client.post(
+            "/api/auth/login",
+            json={
+                "email": "official@example.com",
+                "password": "StrongPassword!123",
+            },
+        )
+        assert login_resp.status_code == 200
+        l_body = login_resp.json()
+        assert isinstance(l_body["token"], str) and len(l_body["token"]) > 20
+        assert l_body["token"] == l_body["access_token"]
+        assert l_body["user"]["name"] == "MS Dhoni"
+        assert l_body["user"]["username"] == "MS Dhoni"
+        assert l_body["user"]["role"] == "fan"
+
+        # Returned `token` authenticates cleanly on protected routes
+        me_resp = await client.get(
+            "/api/_test/me",
+            headers={"Authorization": f"Bearer {l_body['token']}"},
+        )
+        assert me_resp.status_code == 200
+        assert me_resp.json()["name"] == "MS Dhoni"
+        assert me_resp.json()["username"] == "MS Dhoni"
+
+
+async def test_signup_name_username_validation_edge_cases(app) -> None:
+    async with _client(app) as client:
+        # Missing both name and username -> 422
+        missing_both = await client.post(
+            "/api/auth/signup",
+            json={"email": "noname@example.com", "password": "StrongPassword!123"},
+        )
+        assert missing_both.status_code == 422
+
+        # Conflicting name and username -> 422
+        conflict = await client.post(
+            "/api/auth/signup",
+            json={
+                "email": "conflict@example.com",
+                "password": "StrongPassword!123",
+                "name": "Player One",
+                "username": "Player Two",
+            },
+        )
+        assert conflict.status_code == 422
+
+        # Role injection with official `name` field -> still rejected 422
+        role_spoof = await client.post(
+            "/api/auth/signup",
+            json={
+                "email": "spoof@example.com",
+                "password": "StrongPassword!123",
+                "name": "Bad Actor",
+                "role": "admin",
+            },
+        )
+        assert role_spoof.status_code == 422
+
+        # Matching name and username -> 201
+        matching = await client.post(
+            "/api/auth/signup",
+            json={
+                "email": "match@example.com",
+                "password": "StrongPassword!123",
+                "name": "Valid Fan",
+                "username": "Valid Fan",
+            },
+        )
+        assert matching.status_code == 201
+        assert matching.json()["user"]["name"] == "Valid Fan"
+        assert matching.json()["user"]["username"] == "Valid Fan"

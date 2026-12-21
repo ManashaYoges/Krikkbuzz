@@ -9,6 +9,8 @@ import random
 from typing import Any
 
 from fastapi import status
+from pymongo.read_concern import ReadConcern
+from pymongo.write_concern import WriteConcern
 
 from app.core.exceptions import AppError
 from app.models.match import (
@@ -130,15 +132,22 @@ def ball_public_to_ws_dict(ball: BallPublic) -> dict[str, Any]:
 
 
 class MatchService:
-    """Coordinates match initialization, serialized atomic ingestion, and broadcasts.
+    """Coordinates match initialization, crash-safe atomic ingestion, and broadcasts.
 
-    Atomicity & consistency strategy (matching ``DATABASE_SCHEMA.md`` §3):
+    Atomicity & consistency strategy:
     1. Per-match ``asyncio.Lock`` serializes ball ingestion in the single-process
-       backend so sequence allocation, scoreboard math, and ball inserts stay aligned.
-    2. ``matches.last_seq`` is incremented atomically via ``find_one_and_update`` (``$inc``).
+       backend so sequence allocation, scoreboard math, and broadcasts stay aligned.
+    2. When connected to a MongoDB replica set / Atlas (or transaction-capable test
+       double), ``record_ball`` executes match read, conditional ``last_seq`` +
+       scoreboard update (``matches``), and ball insert (``balls``) inside a single
+       ACID multi-document transaction with ``snapshot`` read concern and ``majority``
+       write concern. A crash or error at any point rolls back all writes together —
+       preventing committed sequence gaps, orphaned balls, and stale scoreboards.
     3. ``balls`` enforces uniqueness with the compound unique index ``(match_id, seq)``.
-    4. ``matches.scoreboard`` / ``cycle`` / ``innings`` are updated after the ball insert
-       succeeds, and ``reconcile_match_state`` recovers from any interrupted startup state.
+    4. On standalone non-replica-set MongoDB (where transactions are unavailable),
+       a logged fallback performs serialized writes paired with startup
+       ``reconcile_match_state`` recovery (hard-crash gap-freedom is NOT guaranteed
+       without a replica set).
     """
 
     def __init__(
@@ -146,11 +155,50 @@ class MatchService:
         match_repo: MatchRepository,
         ball_repo: BallRepository,
         ws_manager: ConnectionManager | None = None,
+        client: Any = None,
     ) -> None:
         self._match_repo = match_repo
         self._ball_repo = ball_repo
         self._ws_manager = ws_manager
+        self._client = client if client is not None else self._infer_client(match_repo)
+        self._transactions_supported: bool | None = None
         self._match_locks: dict[str, asyncio.Lock] = {}
+
+    @staticmethod
+    def _infer_client(match_repo: MatchRepository) -> Any:
+        collection = getattr(match_repo, "_collection", None)
+        database = getattr(collection, "database", None)
+        return getattr(database, "client", None)
+
+    async def _supports_transactions(self) -> bool:
+        """Detect whether the backing MongoDB deployment supports multi-document ACID txns."""
+        if self._transactions_supported is not None:
+            return self._transactions_supported
+
+        if self._client is None or not hasattr(self._client, "start_session"):
+            self._transactions_supported = False
+            return False
+
+        collection = getattr(self._match_repo, "_collection", None)
+        database = getattr(collection, "database", None)
+        if database is None or not hasattr(database, "command"):
+            self._transactions_supported = False
+            return False
+
+        try:
+            hello = await database.command("hello")
+            supported = bool(hello.get("setName") or hello.get("msg") == "isdbgrid")
+        except Exception as exc:
+            logger.warning("Could not probe MongoDB transaction support (%s); assuming unavailable.", type(exc).__name__)
+            supported = False
+
+        if not supported:
+            logger.warning(
+                "MongoDB deployment does not report a replica set or mongos; "
+                "multi-document transactions are disabled (falling back to serialized writes)."
+            )
+        self._transactions_supported = supported
+        return supported
 
     def _lock_for(self, match_id: str) -> asyncio.Lock:
         lock = self._match_locks.get(match_id)
@@ -420,81 +468,61 @@ class MatchService:
         oldest_seq = serialized[0]["seq"] if serialized else None
         return match_doc, serialized, resync_required, oldest_seq
 
-    async def record_ball(
+    async def _persist_delivery_attempt(
         self,
         match_id: str,
-        request: SimulateBallRequest | None = None,
+        request: SimulateBallRequest | None,
         *,
-        source: BallSource = "simulator",
-        rng: random.Random | None = None,
-    ) -> SimulateBallResponse:
-        """Validate, atomically persist, update scoreboard, and broadcast one delivery."""
-        async with self._lock_for(match_id):
-            match_doc = await self._match_repo.find_by_id(match_id)
-            if match_doc is None:
-                raise AppError(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Match '{match_id}' was not found.",
-                    code="MATCH_NOT_FOUND",
-                )
-
-            if match_doc.get("status") == "completed" and not match_doc.get("is_demo", False):
-                raise AppError(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Match is already completed.",
-                    code="MATCH_COMPLETED",
-                )
-
-            now = datetime.now(timezone.utc)
-            teams = match_doc["teams"]
-            batting_code = str(teams["batting"]["code"])
-            bowling_code = str(teams["bowling"]["code"])
-            max_overs = int(match_doc.get("max_overs", DEFAULT_MAX_OVERS))
-            current_cycle = int(match_doc.get("cycle", 1))
-            current_innings = int(match_doc.get("innings", 1 if current_cycle % 2 == 1 else 2))
-
-            delivery = normalize_delivery_request(request, match_doc["scoreboard"], rng=rng)
-            # Compute scoring before allocating seq so pure logic errors never burn a sequence number.
-            app_result = apply_delivery_to_scoreboard(
-                scoreboard=match_doc["scoreboard"],
-                delivery=delivery,
-                batting_code=batting_code,
-                bowling_code=bowling_code,
-                max_overs=max_overs,
+        source: BallSource,
+        rng: random.Random | None,
+        session: Any = None,
+        use_transaction: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Compute and persist one delivery (atomically inside ``session`` when provided)."""
+        match_doc = await self._match_repo.find_by_id(match_id, session=session)
+        if match_doc is None:
+            raise AppError(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Match '{match_id}' was not found.",
+                code="MATCH_NOT_FOUND",
             )
 
-            updated_seq_doc = await self._match_repo.allocate_next_seq(match_id, now)
-            if updated_seq_doc is None:
-                raise AppError(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Match '{match_id}' was not found.",
-                    code="MATCH_NOT_FOUND",
-                )
-            seq = int(updated_seq_doc["last_seq"])
+        if match_doc.get("status") == "completed" and not match_doc.get("is_demo", False):
+            raise AppError(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Match is already completed.",
+                code="MATCH_COMPLETED",
+            )
 
-            ball_doc: dict[str, Any] = {
-                "match_id": match_id,
-                "seq": seq,
-                "cycle": current_cycle,
-                "innings": current_innings,
-                **app_result.ball_fields,
-                "commentary": None,
-                "commentary_status": "pending",
-                "commentary_source": None,
-                "commentary_generated_at": None,
-                "source": source,
-                "created_at": now,
-            }
-            persisted_ball = await self._ball_repo.insert_ball(ball_doc)
+        now = datetime.now(timezone.utc)
+        teams = match_doc["teams"]
+        batting_code = str(teams["batting"]["code"])
+        bowling_code = str(teams["bowling"]["code"])
+        max_overs = int(match_doc.get("max_overs", DEFAULT_MAX_OVERS))
+        current_cycle = int(match_doc.get("cycle", 1))
+        current_innings = int(match_doc.get("innings", 1 if current_cycle % 2 == 1 else 2))
+        expected_last_seq = int(match_doc.get("last_seq", 0))
 
-            cycle_reset_data: dict[str, Any] | None = None
-            next_cycle = current_cycle
-            next_innings = current_innings
-            next_teams = teams
-            next_status = "live"
-            next_scoreboard = app_result.next_scoreboard
-            next_previous_innings: Any = match_doc.get("previous_innings")
+        delivery = normalize_delivery_request(request, match_doc["scoreboard"], rng=rng)
+        # Compute scoring before touching MongoDB so pure logic errors never burn a sequence number.
+        app_result = apply_delivery_to_scoreboard(
+            scoreboard=match_doc["scoreboard"],
+            delivery=delivery,
+            batting_code=batting_code,
+            bowling_code=bowling_code,
+            max_overs=max_overs,
+        )
 
+        cycle_reset_data: dict[str, Any] | None = None
+        next_cycle = current_cycle
+        next_innings = current_innings
+        next_teams = teams
+        next_status = "live"
+        next_scoreboard = app_result.next_scoreboard
+        next_previous_innings: Any = match_doc.get("previous_innings")
+
+        if use_transaction:
+            seq = expected_last_seq + 1
             if app_result.innings_completed:
                 if match_doc.get("is_demo", False):
                     completed_summary = self._build_completed_innings_summary(
@@ -505,8 +533,6 @@ class MatchService:
                         reason=app_result.completion_reason or "overs_completed",
                         ended_at_seq=seq,
                     )
-                    # Preserve the 1st innings summary throughout the 2nd innings;
-                    # clear it when a brand-new 1st innings (new match) begins.
                     next_previous_innings = completed_summary if current_innings == 1 else None
                     next_cycle = current_cycle + 1
                     next_innings = 2 if current_innings == 1 else 1
@@ -528,21 +554,14 @@ class MatchService:
                         "teams": next_teams,
                         "scoreboard": build_scoreboard_snapshot(next_scoreboard),
                     }
-                    logger.info(
-                        "Demo match '%s' rolled over: cycle %d -> %d (innings %d -> %d, reason=%s, seq=%d)",
-                        match_id,
-                        current_cycle,
-                        next_cycle,
-                        current_innings,
-                        next_innings,
-                        app_result.completion_reason,
-                        seq,
-                    )
                 else:
                     next_status = "completed"
 
-            await self._match_repo.update_state(
+            # Conditional update acquires the match write lock first and guards last_seq.
+            committed_match = await self._match_repo.commit_ball_state(
                 match_id,
+                expected_last_seq=expected_last_seq,
+                new_seq=seq,
                 scoreboard=next_scoreboard,
                 cycle=next_cycle,
                 innings=next_innings,
@@ -550,11 +569,161 @@ class MatchService:
                 teams=next_teams,
                 updated_at=now,
                 previous_innings=next_previous_innings,
+                session=session,
             )
+            if committed_match is None:
+                raise RuntimeError(
+                    f"Concurrent sequence conflict for match '{match_id}' at last_seq={expected_last_seq}."
+                )
+
+            ball_doc: dict[str, Any] = {
+                "match_id": match_id,
+                "seq": seq,
+                "cycle": current_cycle,
+                "innings": current_innings,
+                **app_result.ball_fields,
+                "commentary": None,
+                "commentary_status": "pending",
+                "commentary_source": None,
+                "commentary_generated_at": None,
+                "source": source,
+                "created_at": now,
+            }
+            persisted_ball = await self._ball_repo.insert_ball(ball_doc, session=session)
+            if cycle_reset_data is not None:
+                logger.info(
+                    "Demo match '%s' rolled over: cycle %d -> %d (innings %d -> %d, reason=%s, seq=%d)",
+                    match_id,
+                    current_cycle,
+                    next_cycle,
+                    current_innings,
+                    next_innings,
+                    app_result.completion_reason,
+                    seq,
+                )
+            return persisted_ball, cycle_reset_data
+
+        # Non-transactional fallback for standalone MongoDB deployments (no replica set).
+        updated_seq_doc = await self._match_repo.allocate_next_seq(match_id, now)
+        if updated_seq_doc is None:
+            raise AppError(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Match '{match_id}' was not found.",
+                code="MATCH_NOT_FOUND",
+            )
+        seq = int(updated_seq_doc["last_seq"])
+
+        ball_doc = {
+            "match_id": match_id,
+            "seq": seq,
+            "cycle": current_cycle,
+            "innings": current_innings,
+            **app_result.ball_fields,
+            "commentary": None,
+            "commentary_status": "pending",
+            "commentary_source": None,
+            "commentary_generated_at": None,
+            "source": source,
+            "created_at": now,
+        }
+        persisted_ball = await self._ball_repo.insert_ball(ball_doc)
+
+        if app_result.innings_completed:
+            if match_doc.get("is_demo", False):
+                completed_summary = self._build_completed_innings_summary(
+                    cycle=current_cycle,
+                    innings=current_innings,
+                    teams=teams,
+                    scoreboard=app_result.next_scoreboard,
+                    reason=app_result.completion_reason or "overs_completed",
+                    ended_at_seq=seq,
+                )
+                next_previous_innings = completed_summary if current_innings == 1 else None
+                next_cycle = current_cycle + 1
+                next_innings = 2 if current_innings == 1 else 1
+                next_teams = {
+                    "batting": dict(teams["bowling"]),
+                    "bowling": dict(teams["batting"]),
+                }
+                next_scoreboard = build_initial_scoreboard(
+                    str(next_teams["batting"]["code"]),
+                    str(next_teams["bowling"]["code"]),
+                )
+                cycle_reset_data = {
+                    "previous_cycle": current_cycle,
+                    "previous_innings": current_innings,
+                    "previous_innings_summary": completed_summary,
+                    "reason": app_result.completion_reason,
+                    "new_cycle": next_cycle,
+                    "new_innings": next_innings,
+                    "teams": next_teams,
+                    "scoreboard": build_scoreboard_snapshot(next_scoreboard),
+                }
+                logger.info(
+                    "Demo match '%s' rolled over: cycle %d -> %d (innings %d -> %d, reason=%s, seq=%d)",
+                    match_id,
+                    current_cycle,
+                    next_cycle,
+                    current_innings,
+                    next_innings,
+                    app_result.completion_reason,
+                    seq,
+                )
+            else:
+                next_status = "completed"
+
+        await self._match_repo.update_state(
+            match_id,
+            scoreboard=next_scoreboard,
+            cycle=next_cycle,
+            innings=next_innings,
+            status=next_status,
+            teams=next_teams,
+            updated_at=now,
+            previous_innings=next_previous_innings,
+        )
+        return persisted_ball, cycle_reset_data
+
+    async def record_ball(
+        self,
+        match_id: str,
+        request: SimulateBallRequest | None = None,
+        *,
+        source: BallSource = "simulator",
+        rng: random.Random | None = None,
+    ) -> SimulateBallResponse:
+        """Validate, atomically persist (ACID txn on replica set), and broadcast one delivery."""
+        async with self._lock_for(match_id):
+            if await self._supports_transactions():
+                async with await self._client.start_session() as session:
+                    async def _txn_body(active_session: Any) -> tuple[dict[str, Any], dict[str, Any] | None]:
+                        return await self._persist_delivery_attempt(
+                            match_id,
+                            request,
+                            source=source,
+                            rng=rng,
+                            session=active_session,
+                            use_transaction=True,
+                        )
+
+                    persisted_ball, cycle_reset_data = await session.with_transaction(
+                        _txn_body,
+                        read_concern=ReadConcern("snapshot"),
+                        write_concern=WriteConcern("majority"),
+                    )
+            else:
+                persisted_ball, cycle_reset_data = await self._persist_delivery_attempt(
+                    match_id,
+                    request,
+                    source=source,
+                    rng=rng,
+                    session=None,
+                    use_transaction=False,
+                )
 
             ball_public = _ball_doc_to_public(persisted_ball)
 
-            # Broadcast strictly AFTER persistence and while holding the match lock
+            # Broadcast strictly AFTER commit and while holding the match lock
             # (enqueue/buffer is non-blocking in-memory) so live clients receive seqs in order.
             if self._ws_manager is not None:
                 try:

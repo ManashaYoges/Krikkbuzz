@@ -13,9 +13,9 @@ class BallRepository:
     def __init__(self, db: Any) -> None:
         self._collection = db.balls
 
-    async def insert_ball(self, document: dict[str, Any]) -> dict[str, Any]:
+    async def insert_ball(self, document: dict[str, Any], *, session: Any = None) -> dict[str, Any]:
         """Insert a ball document; unique index ``(match_id, seq)`` prevents duplicates."""
-        result = await self._collection.insert_one(document)
+        result = await self._collection.insert_one(document, session=session)
         document["_id"] = result.inserted_id
         return document
 

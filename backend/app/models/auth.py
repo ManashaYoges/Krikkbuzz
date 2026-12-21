@@ -4,7 +4,7 @@ from datetime import datetime
 import re
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 UserRole = Literal["fan", "admin"]
 
@@ -14,25 +14,40 @@ _USERNAME_RE = re.compile(r"^[A-Za-z0-9_ ]+$")
 class SignupRequest(BaseModel):
     """Public fan registration payload.
 
-    ``extra="forbid"`` ensures clients cannot sneak in privileged fields such
-    as ``role: "admin"``. The server always assigns ``role="fan"``.
+    Accepts ``name`` (official competition API field) or ``username`` (backward
+    compatibility). ``extra="forbid"`` ensures clients cannot sneak in privileged
+    fields such as ``role: "admin"``. The server always assigns ``role="fan"``.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     email: EmailStr
-    username: str = Field(..., min_length=3, max_length=30)
+    name: str | None = Field(default=None, min_length=3, max_length=30)
+    username: str | None = Field(default=None, min_length=3, max_length=30)
     password: str = Field(..., min_length=8, max_length=128)
 
-    @field_validator("username")
+    @field_validator("name", "username")
     @classmethod
-    def validate_username(cls, value: str) -> str:
+    def validate_display_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         cleaned = value.strip()
         if len(cleaned) < 3 or len(cleaned) > 30:
-            raise ValueError("Username must be between 3 and 30 characters.")
+            raise ValueError("Name must be between 3 and 30 characters.")
         if not _USERNAME_RE.match(cleaned):
-            raise ValueError("Username may only contain letters, numbers, spaces, and underscores.")
+            raise ValueError("Name may only contain letters, numbers, spaces, and underscores.")
         return cleaned
+
+    @model_validator(mode="after")
+    def reconcile_name_and_username(self) -> "SignupRequest":
+        if self.name is None and self.username is None:
+            raise ValueError("Either 'name' or 'username' is required.")
+        if self.name is not None and self.username is not None and self.name != self.username:
+            raise ValueError("'name' and 'username' must match when both are provided.")
+        resolved = self.name if self.name is not None else self.username
+        self.name = resolved
+        self.username = resolved
+        return self
 
     @field_validator("password")
     @classmethod
@@ -57,16 +72,30 @@ class UserPublic(BaseModel):
     id: str
     email: EmailStr
     username: str
+    name: str = ""
     role: UserRole
+
+    @model_validator(mode="after")
+    def populate_name(self) -> "UserPublic":
+        if not self.name:
+            self.name = self.username
+        return self
 
 
 class AuthResponse(BaseModel):
     """JWT authentication response returned by signup and login."""
 
+    token: str = ""
     access_token: str
     token_type: Literal["bearer"] = "bearer"
     expires_in: int
     user: UserPublic
+
+    @model_validator(mode="after")
+    def populate_token(self) -> "AuthResponse":
+        if not self.token:
+            self.token = self.access_token
+        return self
 
 
 class SimulatorHealth(BaseModel):

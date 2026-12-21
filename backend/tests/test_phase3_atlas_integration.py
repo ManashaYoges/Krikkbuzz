@@ -210,3 +210,57 @@ async def test_atlas_backend_restart_resumes_simulator_without_duplicates(atlas_
     assert sb["legal_balls"] == expected_legal
     assert sb["overs_display"] == f"{expected_legal // 6}.{expected_legal % 6}"
     assert sb["run_rate"] == expected_rr
+
+
+async def test_atlas_transaction_aborts_atomically_on_mid_write_failure(atlas_db) -> None:
+    """Real MongoDB Atlas ACID txn rollback test against isolated DB.
+
+    Injects a failure right before ``insert_ball`` AFTER ``commit_ball_state`` has
+    already updated ``matches`` inside the same transaction session. Atlas MUST
+    roll back ``matches.last_seq`` and ``matches.scoreboard`` atomically so no
+    sequence gap or stale state ever persists.
+    """
+    ball_repo = BallRepository(atlas_db)
+    service = MatchService(
+        MatchRepository(atlas_db),
+        ball_repo,
+        client=atlas_db.client,
+    )
+    assert await service._supports_transactions() is True
+    await service.ensure_demo_match()
+
+    # Commit seq=1 cleanly
+    r1 = await service.record_ball("demo", SimulateBallRequest(event_type="four"))
+    assert r1.ball.seq == 1
+
+    original_insert = ball_repo.insert_ball
+
+    async def aborting_insert(document: dict, *, session=None):
+        # Verify matches update IS visible inside our uncommitted transaction session
+        in_txn_match = await atlas_db.matches.find_one({"_id": "demo"}, session=session)
+        assert in_txn_match is not None and in_txn_match["last_seq"] == 2
+        raise RuntimeError("Simulated hard failure before ball insert commit")
+
+    ball_repo.insert_ball = aborting_insert  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="Simulated hard failure"):
+        await service.record_ball("demo", SimulateBallRequest(event_type="six"))
+
+    # After abort, Atlas MUST have rolled back last_seq and scoreboard completely!
+    persisted_match = await atlas_db.matches.find_one({"_id": "demo"})
+    assert persisted_match is not None
+    assert persisted_match["last_seq"] == 1
+    assert persisted_match["scoreboard"]["runs"] == 4
+    assert persisted_match["scoreboard"]["sixes"] == 0
+    persisted_balls = await atlas_db.balls.find({"match_id": "demo"}).sort("seq", 1).to_list(length=10)
+    assert [b["seq"] for b in persisted_balls] == [1]
+
+    # Restore insert_ball -> next delivery receives seq=2 with zero gap!
+    ball_repo.insert_ball = original_insert  # type: ignore[method-assign]
+    r2 = await service.record_ball("demo", SimulateBallRequest(event_type="six"))
+    assert r2.ball.seq == 2
+    final_match = await atlas_db.matches.find_one({"_id": "demo"})
+    assert final_match is not None
+    assert final_match["last_seq"] == 2
+    assert final_match["scoreboard"]["runs"] == 10
+    final_balls = await atlas_db.balls.find({"match_id": "demo"}).sort("seq", 1).to_list(length=10)
+    assert [b["seq"] for b in final_balls] == [1, 2]
