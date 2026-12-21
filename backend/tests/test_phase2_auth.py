@@ -61,6 +61,7 @@ async def test_ensure_indexes_creates_all_required_indexes(fake_db: FakeDatabase
 
     chat_indexes = {idx["name"]: idx for idx in fake_db.chat_messages.indexes}
     assert "idx_chat_match_created" in chat_indexes
+    assert "idx_chat_match_user_created" in chat_indexes
 
     match_indexes = {idx["name"]: idx for idx in fake_db.matches.indexes}
     assert "idx_matches_status_updated" in match_indexes

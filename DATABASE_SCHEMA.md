@@ -332,14 +332,14 @@ Materialized **cumulative per-match** rankings across repeated simulator cycles,
 
 ### 2.6 `chat_messages`
 
-Persisted **approved** fan chat messages only. Blocked (HTTP 422) messages are never inserted here (optional lightweight audit log in application logs without echoing abusive text excessively).
+Persisted **approved** fan/admin chat messages only. Blocked (HTTP `422`) and moderation-unavailable (HTTP `503`) messages are never inserted here.
 
 ```json
 {
   "_id": "ObjectId('...')",
   "match_id": "demo",
   "user_id": "67668...",
-  "username": "CricketFan07",
+  "display_name": "CricketFan07",
   "text": "What a cover drive from Kohli!",
   "moderation_source": "gemini",
   "created_at": "2026-12-21T10:36:01Z"
@@ -348,11 +348,27 @@ Persisted **approved** fan chat messages only. Blocked (HTTP 422) messages are n
 
 | Field | Type | Notes |
 |---|---|---|
-| `text` | `string` | Trimmed, 1–300 chars |
-| `moderation_source` | `string` | `"gemini"` \| `"local_fallback"` |
+| `text` | `string` | Trimmed, non-empty, `1..300` chars |
+| `display_name` | `string` | Public sender display name (no email, password hash, JWT, or role) |
+| `moderation_source` | `string` | Provider identifier (e.g., `"gemini"`) |
 
 **Indexes:**
-- `{ match_id: 1, created_at: -1 }` — load recent chat history cleanly (last 50 messages)
+- `{ match_id: 1, created_at: -1 }` — (`idx_chat_match_created`)
+- `{ match_id: 1, user_id: 1, created_at: -1 }` — (`idx_chat_match_user_created`)
+
+### 2.7 `chat_rate_limits`
+
+Stores the per-`(match_id, user_id)` rolling **10-second** window of accepted message timestamps (`max 5`). Updated atomically inside the same MongoDB ACID transaction as `chat_messages.insert_one` (on replica sets / Atlas).
+
+```json
+{
+  "_id": "demo:67668...",
+  "match_id": "demo",
+  "user_id": "67668...",
+  "timestamps": ["2026-12-21T10:36:01Z"],
+  "updated_at": "2026-12-21T10:36:01Z"
+}
+```
 
 ---
 

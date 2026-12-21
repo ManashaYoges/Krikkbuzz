@@ -2,7 +2,7 @@
 
 Real-time cricket match centre with AI commentary, grounded match Q&A, over-based predictions, live leaderboard, and moderated fan chat.
 
-> **Status:** Phase 4 complete (Backend Core, Auth/RBAC, Match Engine with ACID Transactions, Continuous Demo Simulator, Zero-Gap WebSocket Replay, Over-Based Predictions, Scoring, and Cumulative Live Leaderboard). Phase 5+ modules (fan chat, AI commentary/Q&A, frontend UI) are not yet implemented.
+> **Status:** Phase 5 complete (Backend Core, Auth/RBAC, Match Engine with ACID Transactions, Continuous Demo Simulator, Zero-Gap WebSocket Replay, Predictions & Cumulative Leaderboard, Live Chat with Atomic Rate Limiting & Fail-Closed Gemini AI Moderation). Phase 6+ modules (AI commentary/Q&A, frontend UI) are not yet implemented.
 
 ## Stack
 
@@ -105,3 +105,9 @@ cd backend
 - **Over-based predictions (`POST /api/matches/{id}/predictions`):** Authenticated fans predict `0-5`, `6-10`, or `11+` for a 1-indexed over (`1..max_overs`) in the active innings. Enforces server-side locking under the shared per-match `asyncio.Lock` + MongoDB ACID transaction using both `delivery_attempt_in_over` and persisted `balls` (wides and no-balls lock the over immediately; locked/duplicate returns HTTP `409`).
 - **Scoring & idempotency:** Exact = `10`, adjacent = `3`, incorrect = `0` over ordered buckets `0-5 → 6-10 → 11+`, summing `runs_total` across all deliveries including extras. Scores atomically inside the `record_ball` transaction on over completion or innings end (final partial over); voids unstarted future overs. Conditional `pending -> scored` transitions prevent double-awarding on retries or restarts.
 - **Cumulative leaderboard (`GET /api/matches/{id}/leaderboard`):** Public, cumulative per `match_id` across repeated simulator cycles, deterministically ranked (`total_points` DESC, `correct_predictions` DESC, `partial_predictions` DESC, `total_predictions` ASC, `updated_at` ASC, `display_name` ASC, `user_id` ASC), and exposes no private user fields.
+
+## Phase 5 Highlights
+
+- **Live match chat (`POST /api/matches/{id}/chat`):** Authenticated `fan` and `admin` users can send trimmed non-empty messages (`1..300` chars). Persisted strictly after moderation and broadcast only to clients watching that specific match (`chat_message` WS event).
+- **Fail-closed Gemini AI moderation (`backend/app/services/moderation_service.py`):** Uses `google-genai` async client with `GEMINI_MODEL` (default `gemini-2.5-flash`), structured JSON output (`ModerationDecision`), and XML-delimited untrusted text wrapping to defend against prompt injection. Missing `GEMINI_API_KEY`, timeouts, API/quota errors, or malformed JSON fail closed with HTTP `503` (never silently allow). Blocked messages return HTTP `422` and are never stored or broadcast.
+- **Atomic rate limiting:** Maximum **5 accepted messages per user per match** in any rolling **10-second window** (HTTP `429` + `Retry-After` header). Enforced before calling Gemini and committed atomically inside a MongoDB ACID transaction using `chat_rate_limits` alongside `chat_messages`.

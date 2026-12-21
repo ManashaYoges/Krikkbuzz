@@ -61,15 +61,12 @@ A controlled, verifiable rollout covering **M1–M7**. Each phase ends with expl
   - `GET /api/matches/{id}/leaderboard` (public, cumulative per match, deterministic tie-breaking, no private fields)
 - **Verification**: Tests covering creation/validation, wide/no-ball locking, race serialization, 10/3/0 scoring boundaries, extras, partial overs, idempotency, tie-breaking, privacy, restart persistence, and real Atlas ACID transaction rollback.
 
-### Phase 5 — Realtime Fan Chat, Rate Limiting & AI Moderation (M5)
-- Implement `services/ai_service.py` (base async `google-genai` client with timeouts & JSON parsing).
-- Implement `repositories/chat_repository.py`.
-- Implement `services/chat_service.py`:
-  - In-memory sliding-window rate limiter (5 msgs / 10s / user → HTTP 429 + `Retry-After`)
-  - Stage 1 deterministic abuse filter + Stage 2 Gemini moderation → HTTP 422
-  - Persist approved message → broadcast `chat_message` over WS
-- Wire route: `POST /api/matches/{id}/chat`.
-- **Verification**: Burst 6 messages in 1s (5 succeed, 6th returns 429); abusive message returns 422 and does not appear in DB or WS; clean message broadcasts in real time.
+### Phase 5 — Realtime Fan Chat, Rate Limiting & AI Moderation (M5) *(Completed)*
+- Implemented `models/chat.py`, `repositories/chat_repository.py`, `services/moderation_service.py`, `services/chat_service.py`, `api/routes/chat.py`.
+- Mandatory **fail-closed** Gemini AI moderation (`GeminiModerationService`, structured JSON `ModerationDecision`, prompt-injection delimiters, HTTP `503` on missing key/timeout/error/malformed JSON, HTTP `422` on blocked message).
+- Atomic rolling **5 accepted messages / 10s per user per match** rate limit (`chat_rate_limits` updated in the same MongoDB ACID txn as `chat_messages` insert; HTTP `429` + `Retry-After`, checked before Gemini to protect quota).
+- Match-isolated `chat_message` WebSocket broadcast strictly after commit.
+- **Verification**: Mocked moderation & API tests, concurrent burst (8 requests → 5×`201`, 3×`429`), WS match isolation, and isolated Atlas txn rollback test (`krikbuzz_live_test_phase5`).
 
 ### Phase 6 — Asynchronous AI Commentary & Grounded Ask the Match (M6)
 - Implement `services/commentary_worker.py` (`asyncio.Queue`, bounded size, background task started in FastAPI lifespan).

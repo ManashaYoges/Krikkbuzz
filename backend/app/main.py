@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes.auth import router as auth_router
+from app.api.routes.chat import router as chat_router
 from app.api.routes.health import router as health_router
 from app.api.routes.matches import router as matches_router
 from app.api.routes.predictions import router as predictions_router
@@ -18,10 +19,13 @@ from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.seed import seed_admin_user
 from app.repositories.ball_repository import BallRepository
+from app.repositories.chat_repository import ChatRepository
 from app.repositories.leaderboard_repository import LeaderboardRepository
 from app.repositories.match_repository import MatchRepository
 from app.repositories.prediction_repository import PredictionRepository
+from app.services.chat_service import ChatService
 from app.services.match_service import MatchService
+from app.services.moderation_service import GeminiModerationService
 from app.services.prediction_service import PredictionService
 from app.services.simulator_service import DemoSimulatorService
 from app.ws.manager import ConnectionManager
@@ -67,6 +71,15 @@ def create_app(
             prediction_service=prediction_service,
         )
         prediction_service.bind_match_service(match_service)
+        moderation_service = GeminiModerationService(settings)
+        chat_service = ChatService(
+            match_repo,
+            ChatRepository(db),
+            moderation_service,
+            ws_manager=ws_manager,
+            match_service=match_service,
+            client=db_manager.client,
+        )
         simulator = DemoSimulatorService(
             match_service,
             interval_seconds=settings.SIMULATOR_INTERVAL_SECONDS,
@@ -74,6 +87,8 @@ def create_app(
         )
         app.state.match_service = match_service
         app.state.prediction_service = prediction_service
+        app.state.moderation_service = moderation_service
+        app.state.chat_service = chat_service
         app.state.simulator = simulator
 
         if await db_manager.ping():
@@ -97,8 +112,8 @@ def create_app(
 
     app = FastAPI(
         title="Krikbuzz Live API",
-        version="0.4.0",
-        description="Real-time cricket match centre backend (Phase 4: Match Engine, Live WS, Predictions & Leaderboard).",
+        version="0.5.0",
+        description="Real-time cricket match centre backend (Phase 5: Match Engine, WS, Predictions & Moderated Chat).",
         lifespan=lifespan,
     )
 
@@ -108,6 +123,8 @@ def create_app(
     app.state.simulator_running = False
     app.state.match_service = None
     app.state.prediction_service = None
+    app.state.moderation_service = None
+    app.state.chat_service = None
     app.state.simulator = None
 
     app.add_middleware(
@@ -120,11 +137,12 @@ def create_app(
 
     register_exception_handlers(app)
 
-    # Phase 2, 3 & 4 routers
+    # Phase 2, 3, 4 & 5 routers
     app.include_router(health_router)
     app.include_router(auth_router)
     app.include_router(matches_router)
     app.include_router(predictions_router)
+    app.include_router(chat_router)
     app.include_router(ws_router)
 
     return app

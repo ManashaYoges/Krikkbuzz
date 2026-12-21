@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     GEMINI_MODEL: str = "gemini-2.5-flash"
     GEMINI_TIMEOUT_SECONDS: float = Field(default=8.0, gt=0)
     MODERATION_TIMEOUT_SECONDS: float = Field(default=4.0, gt=0)
-    MODERATION_FAIL_CLOSED: bool = False
+    MODERATION_FAIL_CLOSED: bool = True
 
     # Demo Match Simulator (used in Phase 3)
     SIMULATOR_ENABLED: bool = True

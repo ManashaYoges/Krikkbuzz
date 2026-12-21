@@ -132,6 +132,10 @@ async def ensure_indexes(db: Any) -> None:
         [("match_id", ASCENDING), ("created_at", DESCENDING)],
         name="idx_chat_match_created",
     )
+    await db.chat_messages.create_index(
+        [("match_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)],
+        name="idx_chat_match_user_created",
+    )
 
     logger.info("MongoDB indexes ensured across all 6 collections")
 

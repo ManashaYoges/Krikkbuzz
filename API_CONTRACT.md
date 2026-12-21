@@ -337,10 +337,10 @@ Validation:
 ## 9. `POST /api/matches/{id}/chat`
 
 **Auth:** Required (`fan` or `admin`)  
-**Rate Limit:** **5 messages per 10 seconds per user** (sliding window).  
-**Moderation:** Two-stage deterministic + Gemini check **before** storing or broadcasting.
+**Rate Limit:** **5 accepted messages per user per match within any rolling 10-second window** (backed by per-`(match_id, user_id)` lock + MongoDB `chat_rate_limits` inside an ACID transaction). Rejected (`422`) and unavailable (`503`) requests do **not** consume a rate-limit slot.  
+**Moderation:** Mandatory **fail-closed** Gemini AI moderation (`GEMINI_MODEL`, default `gemini-2.5-flash`) with structured JSON output (`ModerationDecision`) and prompt-injection delimiters **before** saving or broadcasting. Never silently allows messages if Gemini fails, times out, returns malformed JSON, or lacks an API key.
 
-**Request Body:**
+**Request Body** (`extra="forbid"`):
 ```json
 {
   "text": "What a cover drive from Kohli!"
@@ -348,7 +348,8 @@ Validation:
 ```
 
 Validation:
-- `text`: non-empty trimmed string, `1..300` chars.
+- `text`: non-empty trimmed string, `1..300` chars (whitespace-only rejected with `422`).
+- Unexpected/spoofed fields (`user_id`, `display_name`, `role`) rejected with `422`.
 
 **Response `201 Created`:**
 ```json
@@ -357,7 +358,7 @@ Validation:
     "id": "6766a...",
     "match_id": "demo",
     "user_id": "67668...",
-    "username": "CricketFan07",
+    "display_name": "CricketFan07",
     "text": "What a cover drive from Kohli!",
     "moderation_source": "gemini",
     "created_at": "2026-12-21T10:36:01Z"
@@ -366,23 +367,33 @@ Validation:
 ```
 
 **Errors:**
-- **`422 Unprocessable Entity`** — Message blocked by AI moderation:
+- **`401 Unauthorized`** — Missing/invalid/expired JWT.
+- **`403 Forbidden`** — Authenticated user role not permitted to chat.
+- **`404 Not Found`** — Match not found (`MATCH_NOT_FOUND`).
+- **`422 Unprocessable Content`** — Invalid payload (`VALIDATION_ERROR`) OR message blocked by AI moderation:
   ```json
   {
-    "detail": "Message blocked by moderation: abusive or disrespectful language detected.",
+    "detail": "Message blocked by moderation: prohibited content detected.",
     "code": "CHAT_MODERATION_BLOCKED",
-    "category": "harassment"
+    "reason": "abusive_content"
   }
   ```
-- **`429 Too Many Requests`** — Exceeded 5 messages / 10 seconds:
+- **`429 Too Many Requests`** — Exceeded 5 accepted messages / 10 seconds for `(match_id, user_id)`:
   ```json
   {
-    "detail": "Rate limit exceeded. Please wait before sending another message.",
+    "detail": "Rate limit exceeded. Maximum 5 messages per 10 seconds per match.",
     "code": "CHAT_RATE_LIMITED",
     "retry_after_seconds": 3.4
   }
   ```
   Header: `Retry-After: 4`
+- **`503 Service Unavailable`** — Moderation service unconfigured, timed out, errored, or returned malformed output:
+  ```json
+  {
+    "detail": "Chat moderation service is temporarily unavailable. Please try again shortly.",
+    "code": "CHAT_MODERATION_UNAVAILABLE"
+  }
+  ```
 
 ---
 

@@ -23,10 +23,13 @@ from app.core.security import get_current_user, require_admin
 from app.core.seed import seed_admin_user
 from app.main import create_app
 from app.models.auth import UserPublic
+from app.models.chat import ModerationDecision
 from app.repositories.ball_repository import BallRepository
+from app.repositories.chat_repository import ChatRepository
 from app.repositories.leaderboard_repository import LeaderboardRepository
 from app.repositories.match_repository import MatchRepository
 from app.repositories.prediction_repository import PredictionRepository
+from app.services.chat_service import ChatService
 from app.services.match_service import MatchService
 from app.services.prediction_service import PredictionService
 from app.ws.manager import ConnectionManager
@@ -133,7 +136,15 @@ class FakeSession:
     def _snapshot(self) -> dict[str, list[dict[str, Any]]]:
         return {
             name: deepcopy(getattr(self._db, name)._docs)
-            for name in ("users", "matches", "balls", "predictions", "leaderboard", "chat_messages")
+            for name in (
+                "users",
+                "matches",
+                "balls",
+                "predictions",
+                "leaderboard",
+                "chat_messages",
+                "chat_rate_limits",
+            )
         }
 
     def _rollback(self) -> None:
@@ -274,6 +285,7 @@ class FakeDatabase:
         self.predictions = FakeCollection("predictions", self)
         self.leaderboard = FakeCollection("leaderboard", self)
         self.chat_messages = FakeCollection("chat_messages", self)
+        self.chat_rate_limits = FakeCollection("chat_rate_limits", self)
 
     async def command(self, name: str) -> dict[str, Any]:
         if name == "ping":
@@ -373,10 +385,28 @@ async def app(test_settings: Settings, fake_db: FakeDatabase):
         prediction_service=prediction_service,
     )
     prediction_service.bind_match_service(match_service)
+
+    class _AllowAllMockModeration:
+        provider_name = "mock_gemini"
+
+        async def evaluate_message(self, text: str) -> ModerationDecision:
+            return ModerationDecision(allowed=True, reason=None)
+
+    moderation_service = _AllowAllMockModeration()
+    chat_service = ChatService(
+        match_repo,
+        ChatRepository(fake_db),
+        moderation_service,
+        ws_manager=ws_manager,
+        match_service=match_service,
+        client=fake_db.client,
+    )
     await match_service.ensure_demo_match()
     await prediction_service.reconcile_pending_predictions("demo")
     application.state.match_service = match_service
     application.state.prediction_service = prediction_service
+    application.state.moderation_service = moderation_service
+    application.state.chat_service = chat_service
     yield application
     await ws_manager.close_all()
     await db_manager.close()

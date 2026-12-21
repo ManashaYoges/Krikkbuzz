@@ -368,6 +368,23 @@ class ConnectionManager:
             ),
         )
 
+    async def broadcast_chat_message(
+        self,
+        match_id: str,
+        message: dict[str, Any],
+    ) -> None:
+        """Broadcast an accepted, moderated chat message to the match's room."""
+        await self.broadcast(
+            match_id,
+            build_ws_event(
+                event_type="chat_message",
+                match_id=match_id,
+                seq=None,
+                replayed=False,
+                data=message,
+            ),
+        )
+
     async def close_all(self) -> None:
         """Gracefully close all active WebSocket connections during app shutdown."""
         async with self._rooms_lock:
