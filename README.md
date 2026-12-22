@@ -2,7 +2,7 @@
 
 Real-time cricket match centre with AI commentary, grounded match Q&A, over-based predictions, live leaderboard, and moderated fan chat.
 
-> **Status:** Phase 6 complete (Backend Core, Auth/RBAC, Match Engine with ACID Transactions, Continuous Demo Simulator, Zero-Gap WebSocket Replay, Predictions & Cumulative Leaderboard, Live Chat with Atomic Rate Limiting & AI Moderation, Non-Blocking AI Commentary, and Grounded Ask the Match). Phase 7 (React + Vite frontend) is not yet implemented.
+> **Status:** Phase 7 complete (Backend Core, Auth/RBAC, Match Engine with ACID Transactions, Continuous Demo Simulator, Zero-Gap WebSocket Replay, Predictions & Cumulative Leaderboard, Live Chat with Atomic Rate Limiting & AI Moderation, Non-Blocking AI Commentary, Grounded Ask the Match, and Responsive React + Vite Frontend). Phase 8 (final deployment hardening) has not started.
 
 ## Stack
 
@@ -117,3 +117,28 @@ cd backend
 - **Non-blocking AI commentary (`backend/app/services/commentary_worker.py`):** Runs in a bounded background `asyncio.Queue` task triggered strictly after DB commit, WS `ball` broadcast, and lock release. Persists `generated`/`failed` conditionally on `balls` (`commentary_status`), prevents duplicate generation, recovers `pending` balls on startup, emits `commentary_update` after persistence, and exposes bounded `GET /api/matches/{id}/commentary`.
 - **Grounded Ask the Match (`POST /api/matches/{id}/ask`):** Requires JWT (`fan` or `admin`). Computes exact statistics (runs, wickets, overs, run rate, extras, fours/sixes, batter/bowler stats, last over, previous innings summary) in Python from MongoDB, wraps untrusted questions safely, strips hallucinated citations, refuses unsupported questions (`supported: false`), and returns HTTP `503` if Gemini is unavailable.
 - **Gemini configuration:** Add `GEMINI_API_KEY=your_actual_key` to `backend/.env` (never commit `.env`). Optional settings: `GEMINI_MODEL` (`gemini-2.5-flash`), `GEMINI_TIMEOUT_SECONDS` (`8.0`), `COMMENTARY_ENABLED` (`true`), `COMMENTARY_QUEUE_MAXSIZE` (`200`).
+
+## Phase 7 — Frontend Setup, Testing & Startup
+
+### Configure environment
+Copy `frontend/.env.example` to `frontend/.env`:
+```env
+VITE_API_BASE_URL=http://localhost:8000
+VITE_WS_BASE_URL=ws://localhost:8000
+```
+
+### Install, test, build & run
+```powershell
+cd frontend
+npm install
+npm test
+npm run build
+npm run dev
+```
+Open `http://localhost:5173` while the FastAPI backend is running on `http://localhost:8000`.
+
+### Frontend highlights
+- **Pages:** Match Dashboard (`/`), Live Match Centre (`/matches/:id`), Login (`/login`), Registration (`/register`), and protected Profile (`/profile`).
+- **Realtime:** `useMatchSocket` + `useMatchFeed` implement `/ws?matchId={id}&since={lastSeq}` with `sync_start`/`ball`/`replay_complete`, `commentary_update`, `chat_message`, `prediction_settled`, `leaderboard_update`, `match_cycle_reset`, `ping`/`pong`, `Map<seq, ball>` deduplication, `sessionStorage` sequence persistence, exponential backoff with jitter, and REST polling fallback.
+- **Interactive panels:** Over predictions + cumulative leaderboard, moderated live chat with `422`/`429` countdown/`503` feedback, grounded Ask the Match with citations, and admin-only simulator controls (RBAC enforced server-side).
+- **Accessibility & responsiveness:** Mobile-first dark navy/lime broadcast design, zero horizontal overflow, skip link, keyboard focus rings, `aria-live="polite"` scoreboard updates, and `prefers-reduced-motion` support.

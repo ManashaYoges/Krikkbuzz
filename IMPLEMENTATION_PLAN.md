@@ -76,19 +76,18 @@ A controlled, verifiable rollout covering **M1–M7**. Each phase ends with expl
 - `POST /api/matches/{id}/ask` (JWT required, `fan` and `admin`) computes exact cricket stats in Python from persisted MongoDB data, wraps `<match_context>` + `<untrusted_question>`, filters hallucinated citations, refuses unsupported questions (`supported: false`), and fails safely with HTTP `503` when Gemini is unavailable/unconfigured.
 - **Verification**: Mocked commentary/QA tests (non-blocking gate test, persist-before-broadcast, dedup, retry, recovery, history bounds/isolation, grounding stats, previous innings isolation, prompt-injection neutralization, unsupported refusal, 503 safety) and isolated Atlas tests (`krikbuzz_live_test_phase6`).
 
-### Phase 7 — Responsive Accessible Frontend (M7)
-- Prerequisite: Install Node.js LTS locally, then `npm install` in `frontend/`.
-- Configure Vite + Tailwind CSS + accessible high-contrast cricket broadcast theme (mobile-first, light/dark legible contrast).
-- Build `api/client.js`, `context/AuthContext.jsx`, `hooks/useMatchSocket.js`, `hooks/useMatchFeed.js`.
-- Build views/components:
-  - Sticky live scoreboard (`aria-live="polite"`) + connection status indicator
-  - Ball-by-ball timeline with commentary status shimmer & cycle divider
-  - Predictions panel (locked/open visual states, accessible radio/select controls) + live leaderboard
-  - Fan chat panel (rate-limit countdown, HTTP 422 moderation error alert)
-  - Ask the Match panel (suggested prompts, cited ball badges)
-  - Admin simulate control bar (hidden from fans; backend enforces 403 regardless)
-- Ensure loading skeletons, empty states, error boundaries/banners, keyboard navigation (focus rings, skip link, tab order), and ARIA labels.
-- **Verification**: Build succeeds (`npm run build`), manual responsive checks (375px mobile, 768px tablet, 1280px desktop), keyboard-only walkthrough, WS disconnect/reconnect replay test in browser.
+### Phase 7 — Responsive Accessible Frontend (M7) *(Completed)*
+- Installed Node.js LTS + frontend dependencies (`react`, `vite`, `tailwindcss`, `lucide-react`, `vitest`, `@testing-library/react`).
+- Configured Vite + Tailwind CSS dark navy/lime broadcast design system with `prefers-reduced-motion` support, focus rings, skip link, and responsive mobile-first layouts.
+- Implemented `api/client.js`, `api/endpoints.js`, `context/AuthContext.jsx`, `context/RouterContext.jsx`, `hooks/useMatchSocket.js`, `hooks/useMatchFeed.js`.
+- Implemented pages (`MatchesDashboardPage`, `LiveMatchPage`, `LoginPage`, `RegisterPage`, protected `ProfilePage`) and reusable components:
+  - `ScoreboardCard`, `PreviousInningsBar`, `RecentBallsStrip`, `MatchStatsCard`, `ConnectionBanner`
+  - `BallFeed`, `BallItem` (async commentary status + cycle dividers)
+  - `PredictionPanel`, `LeaderboardPanel`
+  - `ChatPanel` (REST/WS dedup, 422 moderation rejection, 429 retry countdown, 503 unavailable)
+  - `AskMatchPanel` (suggested questions, citations, `supported: false` & 503 states)
+  - `AdminSimulatePanel` (admin-only UI, server-side RBAC enforced)
+- **Verification**: 30 frontend tests passing (Vitest + RTL), Vite production build clean, 126 backend regression tests passing, live backend + frontend preview smoke test verified.
 
 ### Phase 8 — QA, Hardening & Deployment Readiness
 - Run full backend `pytest` suite and frontend build/lint checks.

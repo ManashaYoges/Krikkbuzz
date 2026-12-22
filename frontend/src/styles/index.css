@@ -1,0 +1,129 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    --bg-canvas: #090f1d;
+    --bg-surface: #101828;
+    --bg-elevated: #172236;
+    --border-subtle: #23324d;
+    --text-primary: #f1f5f9;
+    --text-secondary: #94a3b8;
+    --accent-live: #4ade80;
+    --accent-live-hover: #22c55e;
+  }
+
+  html {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent-live);
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  .kb-card {
+    @apply bg-surface border border-borderline rounded-lg;
+  }
+
+  .kb-card-elevated {
+    @apply bg-elevated border border-borderline rounded-lg;
+  }
+
+  .kb-btn-primary {
+    @apply inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2 rounded-md bg-accent text-slate-950 font-semibold text-sm transition-colors hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  .kb-btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2 rounded-md bg-elevated text-slate-100 border border-borderline font-medium text-sm transition-colors hover:bg-slate-800 hover:border-slate-500 disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  .kb-btn-ghost {
+    @apply inline-flex items-center justify-center gap-2 min-h-[40px] px-3 py-1.5 rounded-md text-slate-300 font-medium text-sm transition-colors hover:text-white hover:bg-elevated disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  .kb-input {
+    @apply w-full min-h-[44px] px-3.5 py-2.5 rounded-md bg-canvas border border-borderline text-slate-100 placeholder-slate-500 text-sm transition-colors focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 disabled:opacity-50;
+  }
+
+  .kb-label {
+    @apply block text-xs font-semibold uppercase tracking-wider text-slate-300 mb-1.5;
+  }
+
+  .tabular-score {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  z-index: 100;
+  padding: 0.75rem 1rem;
+  background: #4ade80;
+  color: #020617;
+  font-weight: 700;
+  border-radius: 0 0 0.5rem 0;
+}
+
+.skip-link:focus {
+  left: 0;
+}
+
+@keyframes scoreFlash {
+  0% {
+    background-color: rgba(74, 222, 128, 0.22);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+@keyframes livePulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
+.animate-score-flash {
+  animation: scoreFlash 900ms ease-out;
+}
+
+.animate-live-pulse {
+  animation: livePulse 1.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-score-flash,
+  .animate-live-pulse,
+  .animate-spin,
+  .animate-pulse {
+    animation: none !important;
+  }
+  * {
+    transition-duration: 0.01ms !important;
+  }
+}
