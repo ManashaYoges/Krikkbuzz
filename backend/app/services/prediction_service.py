@@ -164,7 +164,7 @@ class PredictionService:
         max_overs = int(match_doc.get("max_overs", DEFAULT_MAX_OVERS))
         if payload.over > max_overs:
             raise AppError(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Over must be between 1 and {max_overs}.",
                 code="INVALID_OVER",
             )

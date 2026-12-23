@@ -33,9 +33,9 @@ describe('WebSocket integration & sequence handling', () => {
     vi.useRealTimers();
   });
 
-  async function mountFeed() {
+  async function mountFeed(token = 'test-jwt-token') {
     const rendered = renderHook(() =>
-      useMatchFeed({ matchId: 'demo', token: null, userId: 'u1' })
+      useMatchFeed({ matchId: 'demo', token, userId: 'u1' })
     );
     await waitFor(() => expect(rendered.result.current.loading).toBe(false));
     await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThanOrEqual(1));
@@ -107,7 +107,18 @@ describe('WebSocket integration & sequence handling', () => {
 
     expect(result.current.connectionStatus).toBe('live');
     expect(result.current.balls.some((b) => b.seq === 15)).toBe(true);
-    expect(ws.sent).toEqual([{ type: 'pong' }]);
+    expect(ws.url).not.toContain('token=');
+    expect(ws.sent[0]).toEqual({ type: 'auth', token: 'test-jwt-token' });
+    expect(ws.sent).toContainEqual({ type: 'pong' });
+  });
+
+  it('does not open WebSocket without token and sends no query-string token', async () => {
+    const rendered = renderHook(() =>
+      useMatchFeed({ matchId: 'demo', token: null, userId: null })
+    );
+    await waitFor(() => expect(rendered.result.current.loading).toBe(false));
+    expect(MockWebSocket.instances).toHaveLength(0);
+    expect(rendered.result.current.connectionStatus).toBe('auth_required');
   });
 
   it('14. reconnects with since equal to the last processed sequence', async () => {

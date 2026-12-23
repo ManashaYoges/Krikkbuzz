@@ -1,4 +1,4 @@
-"""Native FastAPI WebSocket endpoint with zero-gap missed-ball replay."""
+"""Native FastAPI WebSocket endpoint with post-connect auth and zero-gap replay."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from app.core.config import Settings
 from app.core.exceptions import AppError
 from app.core.security import decode_access_token
+from app.repositories.user_repository import UserRepository
 from app.services.cricket_rules import build_scoreboard_snapshot
 from app.services.match_service import MatchService
 from app.ws.manager import MAX_REPLAY_BATCH_SIZE, ConnectionManager, build_ws_event
@@ -33,10 +34,76 @@ def _parse_since(raw_since: str | None) -> int | None:
     return value
 
 
+async def _authenticate_ws_post_connect(
+    websocket: WebSocket,
+    settings: Settings,
+) -> str | None:
+    """Authenticate a newly accepted WebSocket via its first JSON message.
+
+    Expects ``{"type": "auth", "token": "<jwt>"}`` within ``WS_AUTH_TIMEOUT_SECONDS``.
+    Verifies HS256 signature/expiry AND confirms the user still exists in MongoDB.
+    Never logs token strings or raw auth frame payloads.
+    """
+    try:
+        auth_frame: Any = await asyncio.wait_for(
+            websocket.receive_json(),
+            timeout=settings.WS_AUTH_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        await websocket.close(code=4401, reason="Authentication timeout")
+        return None
+    except WebSocketDisconnect:
+        return None
+    except Exception:
+        await websocket.close(code=4401, reason="Invalid authentication frame")
+        return None
+
+    if not isinstance(auth_frame, dict) or auth_frame.get("type") != "auth":
+        await websocket.close(code=4401, reason="Authentication required")
+        return None
+
+    raw_token = auth_frame.get("token")
+    if not isinstance(raw_token, str) or not raw_token.strip():
+        await websocket.close(code=4401, reason="Authentication token missing")
+        return None
+
+    try:
+        payload = decode_access_token(raw_token.strip(), settings)
+    except AppError:
+        await websocket.close(code=4401, reason="Invalid or expired authentication token")
+        return None
+
+    user_id = str(payload.get("sub", "")).strip()
+    if not user_id:
+        await websocket.close(code=4401, reason="Invalid authentication token")
+        return None
+
+    db = websocket.app.state.db_manager.db
+    if db is None:
+        await websocket.close(code=1011, reason="Database unavailable")
+        return None
+
+    user_doc = await UserRepository(db).find_by_id(user_id)
+    if user_doc is None:
+        await websocket.close(code=4401, reason="User account not found")
+        return None
+
+    return str(user_doc["_id"])
+
+
 @router.websocket("/ws")
 async def match_websocket(websocket: WebSocket) -> None:
-    """Stream live deliveries with register-first, buffer-during-replay catch-up."""
+    """Stream live deliveries after post-connect JWT auth with zero-gap replay."""
     params = websocket.query_params
+
+    # Strictly forbid bearer tokens in URL query strings so they never leak into logs.
+    if "token" in params or "access_token" in params:
+        await websocket.close(
+            code=1008,
+            reason="Query string tokens are forbidden; authenticate via first WebSocket message",
+        )
+        return
+
     match_id = (params.get("matchId") or "").strip()
     if not match_id:
         await websocket.close(code=1008, reason="Missing required query parameter: matchId")
@@ -44,23 +111,15 @@ async def match_websocket(websocket: WebSocket) -> None:
 
     since = _parse_since(params.get("since"))
     if since is None:
-        await websocket.close(code=1008, reason="Invalid query parameter: since must be a non-negative integer")
+        await websocket.close(
+            code=1008,
+            reason="Invalid query parameter: since must be a non-negative integer",
+        )
         return
 
     settings: Settings = websocket.app.state.settings
     match_service: MatchService = websocket.app.state.match_service
     ws_manager: ConnectionManager = websocket.app.state.ws_manager
-
-    # Optional JWT identification (never log token values).
-    user_id: str | None = None
-    raw_token = params.get("token")
-    if raw_token:
-        try:
-            payload = decode_access_token(raw_token, settings)
-            user_id = str(payload.get("sub", "")) or None
-        except AppError:
-            await websocket.close(code=1008, reason="Invalid or expired authentication token")
-            return
 
     existing_match = await match_service.get_match_doc(match_id)
     if existing_match is None:
@@ -69,12 +128,16 @@ async def match_websocket(websocket: WebSocket) -> None:
 
     await websocket.accept()
 
+    # Authenticate BEFORE registering in any room or emitting any match/replay data.
+    user_id = await _authenticate_ws_post_connect(websocket, settings)
+    if user_id is None:
+        return
+
     # Step 1: Register in 'replaying' mode BEFORE querying MongoDB so live balls are buffered.
     conn = await ws_manager.register(websocket, match_id, user_id=user_id)
     heartbeat_task: asyncio.Task[None] | None = None
 
     try:
-        # Optional test/coordination hook is not needed; DB read runs while buffering live events.
         match_doc, replay_balls, resync_required, oldest_seq = await match_service.get_replay_balls(
             match_id,
             since=since,
@@ -124,8 +187,6 @@ async def match_websocket(websocket: WebSocket) -> None:
             )
 
         # Step 2: Enqueue missed persisted balls in ascending sequence order (deduped).
-        # Uses enqueue_replay with backpressure so catching up 251-500 balls never evicts
-        # a healthy client while live broadcasts continue buffering safely.
         sent_ball_seqs: set[int] = set()
         highest_sent_seq = since
         for ball in replay_balls:
@@ -193,7 +254,6 @@ async def match_websocket(websocket: WebSocket) -> None:
     except WebSocketDisconnect:
         logger.debug("WebSocket client disconnected from match '%s'", match_id)
     except ValueError:
-        # Ignore malformed client JSON frame and disconnect safely.
         logger.debug("Malformed WebSocket JSON received for match '%s'", match_id)
         try:
             await websocket.close(code=1003, reason="Invalid JSON message")

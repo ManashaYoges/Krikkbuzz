@@ -18,14 +18,11 @@ export function getWsBaseUrl() {
   return 'ws://localhost:8000';
 }
 
-export function buildMatchWsUrl(matchId, since = 0, token = null) {
+export function buildMatchWsUrl(matchId, since = 0) {
   const params = new URLSearchParams({
     matchId: String(matchId),
     since: String(Math.max(0, Number.isFinite(since) ? Math.floor(since) : 0)),
   });
-  if (token) {
-    params.set('token', token);
-  }
   return `${getWsBaseUrl()}/ws?${params.toString()}`;
 }
 

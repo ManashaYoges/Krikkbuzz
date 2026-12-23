@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query, Request, status
 
 from app.core.exceptions import AppError
+from app.core.rate_limit import SlidingWindowRateLimiter
 from app.core.security import get_current_user
 from app.models.ai import (
     AskRequest,
@@ -98,9 +99,12 @@ async def get_commentary_history(
 )
 async def ask_the_match(
     match_id: str,
+    request: Request,
     payload: AskRequest,
-    _current_user: UserPublic = Depends(get_current_user),
+    current_user: UserPublic = Depends(get_current_user),
     ask_service: AskService = Depends(get_ask_service),
 ) -> AskResponse:
     """Answer a question strictly from stored match facts (fan & admin auth required)."""
+    limiter: SlidingWindowRateLimiter = request.app.state.ask_limiter
+    limiter.check_and_record(f"ask:{current_user.id}")
     return await ask_service.ask(match_id, payload)

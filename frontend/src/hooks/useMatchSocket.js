@@ -114,6 +114,14 @@ export function useMatchSocket({
       return undefined;
     }
 
+    if (!token) {
+      setStatus('auth_required');
+      setLastError(null);
+      clearTimers();
+      stopPolling();
+      return undefined;
+    }
+
     unmountedRef.current = false;
     attemptRef.current = 0;
 
@@ -189,7 +197,7 @@ export function useMatchSocket({
       clearTimers();
 
       const since = lastSeqRef.current;
-      const wsUrl = buildMatchWsUrl(matchId, since, token);
+      const wsUrl = buildMatchWsUrl(matchId, since);
       setStatus(attemptRef.current > 0 ? 'reconnecting' : 'connecting');
 
       let socket;
@@ -205,6 +213,13 @@ export function useMatchSocket({
       socket.onopen = () => {
         if (unmountedRef.current || wsRef.current !== socket) return;
         setLastError(null);
+        // Authenticate via post-connect JSON frame — never pass JWT in query string.
+        try {
+          socket.send(JSON.stringify({ type: 'auth', token }));
+        } catch {
+          scheduleReconnect('Unable to authenticate live WebSocket connection.');
+          return;
+        }
         resetSilenceWatchdog(socket);
       };
 
@@ -268,6 +283,14 @@ export function useMatchSocket({
         }
         if (unmountedRef.current || wsRef.current !== socket) return;
         wsRef.current = null;
+
+        // 4401 means authentication failed/expired — do not spam reconnects.
+        if (closeEvent?.code === 4401) {
+          setStatus('disconnected');
+          setLastError('Live stream authentication failed. Please sign in again.');
+          stopPolling();
+          return;
+        }
 
         // 4404 means match not found — do not spam reconnects.
         if (closeEvent?.code === 4404) {

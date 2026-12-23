@@ -6,6 +6,9 @@ import logging
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request as StarletteRequest
+from starlette.responses import Response as StarletteResponse
 
 from app.api.routes.ai import router as ai_router
 from app.api.routes.auth import router as auth_router
@@ -18,6 +21,7 @@ from app.core.config import Settings, get_settings
 from app.core.database import DatabaseManager, create_db_manager, ensure_indexes
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
+from app.core.rate_limit import SlidingWindowRateLimiter
 from app.core.seed import seed_admin_user
 from app.repositories.ball_repository import BallRepository
 from app.repositories.chat_repository import ChatRepository
@@ -150,13 +154,47 @@ def create_app(
     app.state.commentary_worker = None
     app.state.ask_service = None
     app.state.simulator = None
+    app.state.signup_limiter = SlidingWindowRateLimiter(
+        max_requests=settings.AUTH_SIGNUP_RATE_LIMIT,
+        window_seconds=settings.AUTH_SIGNUP_WINDOW_SECONDS,
+        code="AUTH_RATE_LIMITED",
+        detail="Too many signup attempts. Please wait and try again.",
+    )
+    app.state.login_limiter = SlidingWindowRateLimiter(
+        max_requests=settings.AUTH_LOGIN_RATE_LIMIT,
+        window_seconds=settings.AUTH_LOGIN_WINDOW_SECONDS,
+        code="AUTH_RATE_LIMITED",
+        detail="Too many login attempts. Please wait and try again.",
+    )
+    app.state.ask_limiter = SlidingWindowRateLimiter(
+        max_requests=settings.ASK_RATE_LIMIT,
+        window_seconds=settings.ASK_RATE_WINDOW_SECONDS,
+        code="ASK_RATE_LIMITED",
+        detail="Too many Ask the Match questions. Please wait before asking again.",
+    )
 
+    class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+        async def dispatch(self, request: StarletteRequest, call_next):  # type: ignore[override]
+            response: StarletteResponse = await call_next(request)
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("X-Frame-Options", "DENY")
+            response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+            response.headers.setdefault("X-XSS-Protection", "0")
+            if not request.url.path.startswith(("/docs", "/redoc", "/openapi.json")):
+                response.headers.setdefault(
+                    "Content-Security-Policy",
+                    "default-src 'none'; frame-ancestors 'none'",
+                )
+            return response
+
+    app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins_list,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Accept"],
+        expose_headers=["Retry-After"],
     )
 
     register_exception_handlers(app)

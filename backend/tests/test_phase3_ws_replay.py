@@ -69,6 +69,10 @@ def _login_sync(client: TestClient) -> str:
     return resp.json()["access_token"]
 
 
+def _auth_ws(ws, token: str) -> None:
+    ws.send_json({"type": "auth", "token": token})
+
+
 def _recv_until_replay_complete(ws) -> list[dict[str, Any]]:
     frames: list[dict[str, Any]] = []
     while True:
@@ -100,6 +104,7 @@ def test_ws_rejects_invalid_params_unknown_match_and_bad_token() -> None:
                 pass
         assert exc3.value.code == 1008
 
+        # Query-string tokens are strictly forbidden to avoid leaking JWTs in logs.
         with pytest.raises(WebSocketDisconnect) as exc4:
             with client.websocket_connect("/ws?matchId=demo&token=invalid.jwt.token"):
                 pass
@@ -109,6 +114,13 @@ def test_ws_rejects_invalid_params_unknown_match_and_bad_token() -> None:
             with client.websocket_connect("/ws?matchId=nonexistent&since=0"):
                 pass
         assert exc5.value.code == 4404
+
+        # Invalid token in post-connect auth frame closes with 4401 before any data.
+        with pytest.raises(WebSocketDisconnect) as exc6:
+            with client.websocket_connect("/ws?matchId=demo&since=0") as ws:
+                _auth_ws(ws, "invalid.jwt.token")
+                ws.receive_json()
+        assert exc6.value.code == 4401
 
 
 def test_ws_live_broadcast_multiple_clients_and_match_isolation() -> None:
@@ -125,6 +137,9 @@ def test_ws_live_broadcast_multiple_clients_and_match_isolation() -> None:
             client.websocket_connect("/ws?matchId=demo&since=0") as ws_demo_2,
             client.websocket_connect("/ws?matchId=other-match&since=0") as ws_other,
         ):
+            _auth_ws(ws_demo_1, token)
+            _auth_ws(ws_demo_2, token)
+            _auth_ws(ws_other, token)
             assert _recv_until_replay_complete(ws_demo_1)[-1]["type"] == "replay_complete"
             assert _recv_until_replay_complete(ws_demo_2)[-1]["type"] == "replay_complete"
             assert _recv_until_replay_complete(ws_other)[-1]["type"] == "replay_complete"
@@ -178,6 +193,7 @@ def test_ws_reconnect_replays_all_missed_balls_in_order() -> None:
 
         # Initial connection receives balls 1 and 2, then disconnects.
         with client.websocket_connect("/ws?matchId=demo&since=0") as ws1:
+            _auth_ws(ws1, token)
             _recv_until_replay_complete(ws1)
             for et in ("dot", "four"):
                 assert (
@@ -204,6 +220,7 @@ def test_ws_reconnect_replays_all_missed_balls_in_order() -> None:
 
         # Reconnect with since=2 -> MUST replay 3, 4, 5, 6, 7 strictly once in ascending order.
         with client.websocket_connect("/ws?matchId=demo&since=2") as ws2:
+            _auth_ws(ws2, token)
             frames = _recv_until_replay_complete(ws2)
             assert frames[0]["type"] == "sync_start"
             assert frames[0]["data"]["latest_seq"] == 7
@@ -219,7 +236,9 @@ def test_ws_heartbeat_ping_pong_keeps_connection_alive() -> None:
     app, _, _ = _make_sync_app(fake_db)
 
     with TestClient(app) as client:
+        token = _login_sync(client)
         with client.websocket_connect("/ws?matchId=demo&since=0") as ws:
+            _auth_ws(ws, token)
             _recv_until_replay_complete(ws)
             saw_ping = False
             for _ in range(5):
@@ -393,6 +412,7 @@ def test_ws_exact_reconnect_race_condition_scenario() -> None:
 
         # 1-3: Connect with since=10, confirm ascending 11..15, then disconnect after 15.
         with client.websocket_connect("/ws?matchId=demo&since=10") as ws1:
+            _auth_ws(ws1, token)
             initial_frames = _recv_until_replay_complete(ws1)
             replayed_init = [f for f in initial_frames if f["type"] == "ball"]
             assert [f["seq"] for f in replayed_init] == [11, 12]
@@ -452,6 +472,7 @@ def test_ws_exact_reconnect_race_condition_scenario() -> None:
         match_service.get_replay_balls = racing_get_replay_balls  # type: ignore[method-assign]
         try:
             with client.websocket_connect("/ws?matchId=demo&since=15") as ws2:
+                _auth_ws(ws2, token)
                 frames = _recv_until_replay_complete(ws2)
                 assert race_injected is True
                 assert frames[0]["type"] == "sync_start"
@@ -497,6 +518,7 @@ def test_ws_large_replay_between_251_and_500_balls_does_not_evict_client() -> No
     app, _, _ = _make_sync_app(fake_db)
 
     with TestClient(app) as client:
+        token = _login_sync(client)
         match_service: MatchService = app.state.match_service
 
         async def _seed_320() -> None:
@@ -512,6 +534,7 @@ def test_ws_large_replay_between_251_and_500_balls_does_not_evict_client() -> No
         client.portal.call(_seed_320)
 
         with client.websocket_connect("/ws?matchId=demo&since=0") as ws:
+            _auth_ws(ws, token)
             frames = _recv_until_replay_complete(ws)
             balls = [f for f in frames if f["type"] == "ball"]
             assert [b["seq"] for b in balls] == list(range(1, 321))
@@ -530,6 +553,7 @@ def test_ws_cycle_reset_event_includes_first_innings_summary() -> None:
         headers = {"Authorization": f"Bearer {token}"}
 
         with client.websocket_connect("/ws?matchId=demo&since=0") as ws:
+            _auth_ws(ws, token)
             _recv_until_replay_complete(ws)
             assert (
                 client.post(

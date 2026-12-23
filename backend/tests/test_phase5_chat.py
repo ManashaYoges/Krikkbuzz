@@ -405,6 +405,8 @@ def test_chat_ws_broadcast_isolation_between_matches() -> None:
             client.websocket_connect("/ws?matchId=demo&since=0") as ws_demo,
             client.websocket_connect("/ws?matchId=other-chat&since=0") as ws_other,
         ):
+            ws_demo.send_json({"type": "auth", "token": token})
+            ws_other.send_json({"type": "auth", "token": token})
             while ws_demo.receive_json()["type"] != "replay_complete":
                 pass
             while ws_other.receive_json()["type"] != "replay_complete":

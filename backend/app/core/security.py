@@ -139,6 +139,7 @@ async def get_current_user(
         id=str(user_doc["_id"]),
         email=user_doc["email"],
         username=user_doc["username"],
+        name=user_doc["username"],
         role=user_doc["role"],
     )
 

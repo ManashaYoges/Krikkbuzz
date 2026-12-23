@@ -3,11 +3,14 @@
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"})
 
 
 class Settings(BaseSettings):
@@ -30,6 +33,7 @@ class Settings(BaseSettings):
     PORT: int = Field(default=8000, ge=1, le=65535)
     LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     CORS_ORIGINS: str = "http://localhost:5173"
+    TRUST_PROXY_HEADERS: bool = False
 
     # MongoDB
     MONGODB_URI: str = "mongodb://localhost:27017"
@@ -40,12 +44,24 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: Literal["HS256"] = "HS256"
     JWT_EXPIRE_MINUTES: int = Field(default=1440, ge=1, le=10080)
 
+    # WebSocket security
+    WS_AUTH_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0, le=30.0)
+
+    # Endpoint rate limits
+    AUTH_SIGNUP_RATE_LIMIT: int = Field(default=10, ge=1, le=1000)
+    AUTH_SIGNUP_WINDOW_SECONDS: float = Field(default=60.0, gt=0)
+    AUTH_LOGIN_RATE_LIMIT: int = Field(default=15, ge=1, le=1000)
+    AUTH_LOGIN_WINDOW_SECONDS: float = Field(default=60.0, gt=0)
+    ASK_RATE_LIMIT: int = Field(default=10, ge=1, le=1000)
+    ASK_RATE_WINDOW_SECONDS: float = Field(default=60.0, gt=0)
+
     # Google Gemini API (used in Phases 5 & 6)
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-2.5-flash"
     GEMINI_TIMEOUT_SECONDS: float = Field(default=8.0, gt=0)
     MODERATION_TIMEOUT_SECONDS: float = Field(default=4.0, gt=0)
-    MODERATION_FAIL_CLOSED: bool = True
+    # Chat moderation is strictly fail-closed and cannot be disabled.
+    MODERATION_FAIL_CLOSED: Literal[True] = True
     COMMENTARY_ENABLED: bool = True
     COMMENTARY_QUEUE_MAXSIZE: int = Field(default=200, ge=1, le=2000)
 
@@ -64,6 +80,15 @@ class Settings(BaseSettings):
             return ""
         return str(value).strip()
 
+    @field_validator("MODERATION_FAIL_CLOSED", mode="before")
+    @classmethod
+    def enforce_fail_closed(cls, value: object) -> bool:
+        if value is True:
+            return True
+        if isinstance(value, str) and value.strip().lower() in ("true", "1", "yes"):
+            return True
+        raise ValueError("MODERATION_FAIL_CLOSED must remain true; fail-open chat moderation is not permitted.")
+
     @field_validator("JWT_SECRET_KEY")
     @classmethod
     def reject_placeholder_secret(cls, value: str) -> str:
@@ -80,6 +105,26 @@ class Settings(BaseSettings):
         if value and len(value) < 8:
             raise ValueError("SEED_ADMIN_PASSWORD must be at least 8 characters long when set.")
         return value
+
+    @model_validator(mode="after")
+    def validate_production_cors(self) -> "Settings":
+        origins = self.cors_origins_list
+        if self.APP_ENV == "production":
+            if not origins:
+                raise ValueError("CORS_ORIGINS must specify at least one explicit HTTPS origin in production.")
+            for origin in origins:
+                if "*" in origin:
+                    raise ValueError("Wildcard CORS origins are forbidden in production.")
+                parsed = urlparse(origin)
+                if parsed.scheme != "https" or not parsed.hostname:
+                    raise ValueError(
+                        f"Production CORS origin '{origin}' must use explicit https:// scheme."
+                    )
+                if parsed.hostname.lower() in _LOCAL_HOSTS or parsed.hostname.lower().endswith(".localhost"):
+                    raise ValueError(
+                        f"Localhost CORS origin '{origin}' is forbidden in production."
+                    )
+        return self
 
     @property
     def cors_origins_list(self) -> list[str]:

@@ -11,11 +11,16 @@ Protocol: Native FastAPI WebSockets (JSON UTF-8 text frames)
 |---|---|---|---|
 | `matchId` | Yes | — | Target match identifier (e.g., `demo`). Closes with `1008` if missing or `4404` if match not found. |
 | `since` | No | `0` | Highest `seq` the client has already processed. Server replays every ball with `seq > since`. |
-| `token` | No | `null` | Optional JWT for identifying authenticated sockets. Public read-only access is allowed when omitted; if a token is supplied and invalid/expired, the server closes with `1008`. |
+
+**Post-Connect Authentication (No Query Tokens):**
+- Passing `token` or `access_token` in the query string is forbidden and rejected with close code `1008`.
+- Immediately after connecting, the client must send `{ "type": "auth", "token": "<jwt>" }` within `WS_AUTH_TIMEOUT_SECONDS` (default `5s`).
+- The server verifies the HS256 JWT **and** confirms the user exists in MongoDB before registering the socket in any room or sending any replayed/live events. Invalid, expired, missing, or timed-out auth closes with `4401`.
 
 **Close Codes:**
 - `1000`: Normal closure
-- `1008`: Policy violation / invalid query parameters
+- `1008`: Policy violation / invalid query parameters / forbidden query token
+- `4401`: Authentication required, invalid, expired, timed out, or user not found
 - `4404`: Match not found
 - `4408`: Heartbeat timeout (client stopped responding to pings)
 

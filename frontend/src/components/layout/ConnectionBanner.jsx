@@ -37,6 +37,18 @@ export function ConnectionStatusBadge({ status, pollingActive = false }) {
     );
   }
 
+  if (status === 'auth_required') {
+    return (
+      <span
+        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-700/60 text-slate-200 border border-slate-500/40"
+        aria-live="polite"
+      >
+        <WifiOff className="h-3 w-3" aria-hidden="true" />
+        Sign in for Live
+      </span>
+    );
+  }
+
   return (
     <span
       className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-red-500/15 text-red-300 border border-red-500/40"
@@ -50,6 +62,18 @@ export function ConnectionStatusBadge({ status, pollingActive = false }) {
 
 export function ConnectionBanner({ status, pollingActive, reconnectAttempt, wsError, resyncNotice }) {
   if (status === 'live' && !resyncNotice) return null;
+
+  if (status === 'auth_required') {
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        className="mb-4 px-4 py-2.5 rounded-lg bg-slate-800/80 border border-slate-600/60 text-slate-200 text-xs sm:text-sm"
+      >
+        Viewing persisted match snapshot. Sign in to connect to the live authenticated WebSocket stream.
+      </div>
+    );
+  }
 
   if (resyncNotice && status === 'live') {
     return (
