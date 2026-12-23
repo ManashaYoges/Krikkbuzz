@@ -57,9 +57,9 @@ class Settings(BaseSettings):
 
     # Google Gemini API (used in Phases 5 & 6)
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-2.5-flash"
-    GEMINI_TIMEOUT_SECONDS: float = Field(default=8.0, gt=0)
-    MODERATION_TIMEOUT_SECONDS: float = Field(default=4.0, gt=0)
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+    GEMINI_TIMEOUT_SECONDS: float = Field(default=12.0, gt=0)
+    MODERATION_TIMEOUT_SECONDS: float = Field(default=10.0, gt=0)
     # Chat moderation is strictly fail-closed and cannot be disabled.
     MODERATION_FAIL_CLOSED: Literal[True] = True
     COMMENTARY_ENABLED: bool = True

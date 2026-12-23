@@ -361,6 +361,6 @@ class AskService:
             grounded_on_seq=int(context["grounded_on_seq"]),
             cycle=int(context["cycle"]),
             innings=int(context["innings"]),
-            model=getattr(self._provider, "model_name", "gemini-2.5-flash"),
+            model=getattr(self._provider, "model_name", "gemini-3.5-flash-lite"),
             fallback=False,
         )

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from typing import Any, Protocol
 
 from google import genai
@@ -29,14 +30,21 @@ from app.models.ai import AskModelOutput
 logger = logging.getLogger(__name__)
 
 _COMMENTARY_SYSTEM_INSTRUCTION = (
-    "You are a concise live cricket broadcast commentator. "
-    "Generate EXACTLY ONE short, natural, energetic commentary sentence (max 24 words) "
-    "describing ONLY the delivery provided in <delivery_data>. "
-    "Rules: "
-    "- Use ONLY the batter name, bowler name, event_type, runs, extras, wicket_kind, and scoreboard values given. "
-    "- Do NOT invent player names, shots not implied, fielders, injuries, crowds, weather, or extra statistics. "
-    "- Correctly reflect dots, singles, doubles, triples, fours, sixes, wickets, wides, no-balls, byes, and leg-byes. "
-    "- Do NOT repeat any phrasing in <recent_commentary>. "
+    "You are a concise, strictly factual live cricket commentary writer. "
+    "Generate EXACTLY ONE short broadcast sentence (max 22 words) describing ONLY the "
+    "verified facts explicitly present in <delivery_data>. "
+    "Strict grounding rules: "
+    "- Use ONLY the batter name, bowler name, over_ball_label, event_type, runs_batter, "
+    "  runs_extra, runs_total, extra_type, is_wicket, wicket_kind, and scoreboard_after values given. "
+    "- NEVER invent shot types (no cover drive, pull, hook, cut, sweep, flick, lofted, yorker, "
+    "  bouncer, slower ball, or delivery line/length unless explicitly in <delivery_data>). "
+    "- NEVER invent edges, nicks, inside/outside edges, bat contact details, fielding events "
+    "  (no diving stop, misfield, chase, throw, direct hit, fielder names), player reactions, "
+    "  celebrations, injuries, crowd noise, pitch conditions, or weather. "
+    "- If a detail is not explicitly provided in <delivery_data>, omit it completely. "
+    "- Correctly reflect dots, singles, doubles, triples, fours, sixes, wickets, wides, "
+    "  no-balls, byes, and leg-byes. "
+    "- Do NOT repeat exact phrasing from <recent_commentary>. "
     "- Return plain text only (no quotes, no markdown, no prefixes)."
 )
 
@@ -117,6 +125,42 @@ def build_ask_prompt(question: str, match_context: dict[str, Any]) -> str:
         f"<match_context>\n{ctx_json}\n</match_context>\n"
         f"<untrusted_question>\n{safe_q}\n</untrusted_question>"
     )
+
+
+_UNGROUNDED_COMMENTARY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("edge", re.compile(r"\b(?:edg(?:e|ed|es|ing)|nick(?:ed|s|ing)?)\b", re.IGNORECASE)),
+    ("shot_type", re.compile(r"\b(?:cover\s+drive|straight\s+drive|on\s+drive|off\s+drive|pull\s+shot|hook\s+shot|cut\s+shot|upper\s+cut|reverse\s+sweep|sweep(?:s|ing)?|swept|flick(?:s|ed|ing)?|lofted|slog(?:ged|s|ging)?|drives?|pulled|hooked)\b", re.IGNORECASE)),
+    ("delivery_style", re.compile(r"\b(?:yorker|bouncer|slower\s+ball|doosra|googly|inswinger|outswinger|short\s+ball|full\s+toss)\b", re.IGNORECASE)),
+    ("fielding", re.compile(r"\b(?:div(?:e|ed|es|ing)|misfield(?:ed|s)?|direct\s+hit|overthrow(?:s)?|boundary\s+rider|mid-?off|mid-?on|long-?off|long-?on|fine\s+leg|third\s+man|deep\s+square|extra\s+cover|gully|slips?)\b", re.IGNORECASE)),
+    ("reaction_or_context", re.compile(r"\b(?:crowd|spectators?|stadium|roars?|cheering|injur(?:y|ed)|rain(?:ing)?|weather|dew|pitch|celebrat(?:e|ed|es|ion|ing)|fist\s+pump|smiles?|frustrated|stunned|shocked)\b", re.IGNORECASE)),
+)
+
+
+def find_unsupported_commentary_terms(
+    text: str,
+    delivery_facts: dict[str, Any] | None = None,
+) -> list[str]:
+    """Detect fabricated cricket details not present in ``delivery_facts``."""
+    facts_text = json.dumps(delivery_facts or {}, ensure_ascii=False, default=str).lower()
+    flagged: list[str] = []
+    for label, pattern in _UNGROUNDED_COMMENTARY_PATTERNS:
+        match = pattern.search(text)
+        if match and match.group(0).lower() not in facts_text:
+            flagged.append(label)
+    return flagged
+
+
+def validate_commentary_grounding(
+    text: str,
+    delivery_facts: dict[str, Any] | None = None,
+) -> str:
+    """Reject commentary lines containing unsupported/invented match details."""
+    flagged = find_unsupported_commentary_terms(text, delivery_facts)
+    if flagged:
+        raise AIServiceUnavailableError(
+            f"Commentary rejected due to unsupported details: {', '.join(flagged)}."
+        )
+    return text
 
 
 def parse_commentary_text(raw_text: str | None) -> str:
@@ -215,7 +259,8 @@ class GeminiCommentaryService(_GeminiClientBase):
             logger.warning("Gemini commentary failed: %s", type(exc).__name__)
             raise AIServiceUnavailableError("Commentary generation failed.") from exc
 
-        return parse_commentary_text(getattr(response, "text", None))
+        cleaned = parse_commentary_text(getattr(response, "text", None))
+        return validate_commentary_grounding(cleaned, delivery_facts)
 
 
 class GeminiAskService(_GeminiClientBase):

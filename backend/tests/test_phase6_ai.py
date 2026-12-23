@@ -19,9 +19,12 @@ from app.services.ai_service import (
     AIServiceUnavailableError,
     GeminiAskService,
     GeminiCommentaryService,
+    _COMMENTARY_SYSTEM_INSTRUCTION,
     build_ask_prompt,
+    find_unsupported_commentary_terms,
     parse_ask_output,
     parse_commentary_text,
+    validate_commentary_grounding,
 )
 from app.services.ask_service import AskService
 from app.services.commentary_worker import CommentaryWorker, build_delivery_facts
@@ -94,6 +97,51 @@ def test_commentary_and_ask_parsers_reject_empty_and_malformed() -> None:
             parse_commentary_text(bad)
 
     assert parse_commentary_text('  "Cracking drive for four!"  ') == "Cracking drive for four!"
+
+
+def test_commentary_grounding_rejects_invented_details() -> None:
+    facts = {
+        "event_type": "four",
+        "batter": "V. Kohli",
+        "bowler": "M. Starc",
+        "runs_batter": 4,
+        "runs_total": 4,
+        "is_wicket": False,
+        "wicket_kind": None,
+        "over_ball_label": "1.1",
+    }
+    # Prompt explicitly prohibits inventing shots, edges, fielding, reactions, or context.
+    lower_instr = _COMMENTARY_SYSTEM_INSTRUCTION.lower()
+    for term in ("shot types", "edges", "fielding events", "player reactions", "omit it"):
+        assert term in lower_instr
+
+    # Grounded line passes.
+    grounded = "M. Starc to V. Kohli on 1.1, four runs added to the total."
+    assert find_unsupported_commentary_terms(grounded, facts) == []
+    assert validate_commentary_grounding(grounded, facts) == grounded
+
+    # Fabricated terms are rejected.
+    for bad_line in (
+        "M. Starc to V. Kohli, edged away for four runs!",
+        "V. Kohli hits a gorgeous cover drive for four!",
+        "Four runs after a diving stop fails at mid-off.",
+        "Crowd roars as V. Kohli celebrates the four!",
+        "M. Starc bowls a yorker and V. Kohli gets four.",
+    ):
+        assert find_unsupported_commentary_terms(bad_line, facts)
+        with pytest.raises(AIServiceUnavailableError):
+            validate_commentary_grounding(bad_line, facts)
+
+
+async def test_gemini_commentary_rejects_ungrounded_model_output() -> None:
+    class _Models:
+        async def generate_content(self, **kwargs):
+            return SimpleNamespace(text="M. Starc to V. Kohli, edged away for four runs!")
+
+    fake_client = SimpleNamespace(aio=SimpleNamespace(models=_Models()))
+    service = GeminiCommentaryService(_make_settings(), client=fake_client)
+    with pytest.raises(AIServiceUnavailableError, match="unsupported details"):
+        await service.generate_commentary({"event_type": "four", "batter": "V. Kohli", "bowler": "M. Starc"})
 
     for bad_ask in (None, "", "not json", "[]", '{"supported": "yes", "answer": "ok"}', '{"supported": true, "answer": "  "}'):
         with pytest.raises(AIServiceUnavailableError):
