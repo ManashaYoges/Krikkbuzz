@@ -61,6 +61,7 @@ def _make_settings(**overrides: Any) -> Settings:
         "GEMINI_API_KEY": "fake-test-key-never-real",
         "GEMINI_MODEL": "gemini-2.5-flash",
         "MODERATION_TIMEOUT_SECONDS": 0.2,
+        "REDIS_URL": "",
     }
     base.update(overrides)
     return Settings(**base)

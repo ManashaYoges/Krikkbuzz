@@ -341,6 +341,7 @@ def test_settings() -> Settings:
         SEED_ADMIN_PASSWORD=TEST_ADMIN_PASSWORD,
         SIMULATOR_ENABLED=True,
         SIMULATOR_INTERVAL_SECONDS=3.0,
+        REDIS_URL="",
         LOG_LEVEL="WARNING",
     )
 

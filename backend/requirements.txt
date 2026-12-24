@@ -11,6 +11,9 @@ python-dotenv>=1.0.1
 PyJWT>=2.9.0
 argon2-cffi>=23.1.0
 
+# Cross-instance Pub/Sub (G1)
+redis==5.3.1
+
 # AI Integration (M5, M6)
 google-genai>=1.0.0
 

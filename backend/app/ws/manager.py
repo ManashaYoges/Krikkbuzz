@@ -64,6 +64,7 @@ class ClientConnection:
     user_id: str | None = None
     mode: Literal["replaying", "live"] = "replaying"
     replay_buffer: list[dict[str, Any]] = field(default_factory=list)
+    last_live_ball_seq: int = 0
     outbound: asyncio.Queue[dict[str, Any] | None] = field(
         default_factory=lambda: asyncio.Queue(maxsize=MAX_OUTBOUND_QUEUE_SIZE)
     )
@@ -83,12 +84,20 @@ class ConnectionManager:
         max_queue_size: int = MAX_OUTBOUND_QUEUE_SIZE,
         heartbeat_interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
         heartbeat_timeout_seconds: float = DEFAULT_HEARTBEAT_TIMEOUT_SECONDS,
+        event_bus: Any = None,
     ) -> None:
         self._rooms: dict[str, set[ClientConnection]] = {}
         self._rooms_lock = asyncio.Lock()
         self._max_queue_size = max_queue_size
         self.heartbeat_interval_seconds = heartbeat_interval_seconds
         self.heartbeat_timeout_seconds = heartbeat_timeout_seconds
+        self._event_bus = event_bus
+
+    def bind_event_bus(self, event_bus: Any) -> None:
+        """Attach an optional cross-instance Pub/Sub bus (e.g. ``RedisEventBus``)."""
+        self._event_bus = event_bus
+        if event_bus is not None and hasattr(event_bus, "set_handler"):
+            event_bus.set_handler(self.broadcast_local)
 
     def room_size(self, match_id: str) -> int:
         """Return active connection count for a match room."""
@@ -262,6 +271,7 @@ class ConnectionManager:
                 self.enqueue_direct(conn, frame)
 
             conn.replay_buffer.clear()
+            conn.last_live_ball_seq = floor_seq
             conn.mode = "live"
 
             self.enqueue_direct(
@@ -276,15 +286,20 @@ class ConnectionManager:
             )
             return floor_seq
 
-    async def broadcast(self, match_id: str, event: dict[str, Any]) -> None:
-        """Broadcast an event only to sockets subscribed to ``match_id``.
+    async def broadcast_local(self, match_id: str, event: dict[str, Any]) -> None:
+        """Broadcast an event only to sockets connected to THIS instance for ``match_id``.
 
         Connections currently in ``replaying`` mode receive the event in their
-        buffer so nothing is lost during catch-up. Slow or broken connections
-        never block healthy clients or the match simulator.
+        buffer so nothing is lost during catch-up. In ``live`` mode, ``ball``
+        events are guarded by a strictly monotonic per-connection sequence check
+        to drop duplicates or backwards out-of-order deliveries. Slow or broken
+        connections never block healthy clients or the match simulator.
         """
         async with self._rooms_lock:
             targets = list(self._rooms.get(match_id, ()))
+
+        is_ball = event.get("type") == "ball" and _is_int_seq(event.get("seq"))
+        ball_seq = int(event["seq"]) if is_ball else None
 
         for conn in targets:
             if conn.closed or conn.evicted:
@@ -301,7 +316,28 @@ class ConnectionManager:
                     else:
                         conn.replay_buffer.append(event)
                 else:
+                    if is_ball and ball_seq is not None:
+                        if ball_seq <= conn.last_live_ball_seq:
+                            logger.debug(
+                                "Dropping duplicate/out-of-order ball seq=%d (last=%d) for match '%s'",
+                                ball_seq,
+                                conn.last_live_ball_seq,
+                                match_id,
+                            )
+                            continue
+                        conn.last_live_ball_seq = ball_seq
                     self.enqueue_direct(conn, event)
+
+    async def broadcast(self, match_id: str, event: dict[str, Any]) -> None:
+        """Broadcast an event locally and publish to Redis Pub/Sub when attached.
+
+        Local delivery happens immediately so single-instance fallback works even
+        when Redis is unavailable; the Redis bus drops self-originated echoes via
+        ``origin_id`` so local clients never receive duplicates.
+        """
+        await self.broadcast_local(match_id, event)
+        if self._event_bus is not None:
+            await self._event_bus.publish(match_id, event)
 
     async def broadcast_ball(
         self,

@@ -107,11 +107,20 @@ class SimulatorHealth(BaseModel):
     interval_seconds: float
 
 
+class RedisHealth(BaseModel):
+    """Health status snapshot for optional Redis Pub/Sub fan-out."""
+
+    enabled: bool
+    connected: bool
+    instance_id: str
+
+
 class HealthResponse(BaseModel):
     """Response schema for GET /api/health."""
 
     status: Literal["ok", "degraded"]
     service: str
     database: Literal["connected", "disconnected"]
+    redis: RedisHealth | None = None
     simulator: SimulatorHealth
     timestamp: datetime

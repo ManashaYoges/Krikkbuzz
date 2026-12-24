@@ -37,6 +37,7 @@ from app.services.moderation_service import GeminiModerationService
 from app.services.prediction_service import PredictionService
 from app.services.simulator_service import DemoSimulatorService
 from app.ws.manager import ConnectionManager
+from app.ws.redis_bus import RedisEventBus
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,7 @@ def create_app(
     settings_override: Settings | None = None,
     db_manager_override: DatabaseManager | None = None,
     ws_manager_override: ConnectionManager | None = None,
+    event_bus_override: RedisEventBus | None = None,
     start_simulator: bool | None = None,
 ) -> FastAPI:
     """Construct and configure the Krikbuzz Live FastAPI application."""
@@ -52,6 +54,20 @@ def create_app(
     configure_logging(settings.LOG_LEVEL)
     db_manager = db_manager_override if db_manager_override is not None else create_db_manager(settings)
     ws_manager = ws_manager_override if ws_manager_override is not None else ConnectionManager()
+    event_bus = (
+        event_bus_override
+        if event_bus_override is not None
+        else RedisEventBus(
+            redis_url=settings.REDIS_URL,
+            channel_prefix=settings.REDIS_CHANNEL_PREFIX,
+            instance_id=settings.INSTANCE_ID,
+            connect_timeout_seconds=settings.REDIS_CONNECT_TIMEOUT_SECONDS,
+            socket_timeout_seconds=settings.REDIS_SOCKET_TIMEOUT_SECONDS,
+            reconnect_min_seconds=settings.REDIS_RECONNECT_MIN_SECONDS,
+            reconnect_max_seconds=settings.REDIS_RECONNECT_MAX_SECONDS,
+        )
+    )
+    ws_manager.bind_event_bus(event_bus)
     auto_simulate = settings.SIMULATOR_ENABLED if start_simulator is None else start_simulator
 
     def _set_simulator_running(value: bool) -> None:
@@ -117,12 +133,16 @@ def create_app(
             await seed_admin_user(db, settings)
             await match_service.ensure_demo_match()
             await prediction_service.reconcile_pending_predictions("demo")
+            if event_bus.enabled:
+                await event_bus.start()
             if settings.COMMENTARY_ENABLED:
                 await commentary_worker.start()
                 await commentary_worker.recover_pending_commentary("demo")
             if auto_simulate:
                 await simulator.start()
         else:
+            if event_bus.enabled:
+                await event_bus.start()
             logger.warning(
                 "MongoDB unreachable during startup; index creation, admin seed, demo match, and simulator were skipped."
             )
@@ -131,6 +151,7 @@ def create_app(
         finally:
             await simulator.stop()
             await commentary_worker.stop()
+            await event_bus.stop()
             await ws_manager.close_all()
             await db_manager.close()
             logger.info("Shutdown complete for %s", settings.APP_NAME)
@@ -145,6 +166,7 @@ def create_app(
     app.state.settings = settings
     app.state.db_manager = db_manager
     app.state.ws_manager = ws_manager
+    app.state.event_bus = event_bus
     app.state.simulator_running = False
     app.state.ball_repo = None
     app.state.match_service = None

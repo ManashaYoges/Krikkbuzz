@@ -39,6 +39,15 @@ class Settings(BaseSettings):
     MONGODB_URI: str = "mongodb://localhost:27017"
     MONGODB_DB_NAME: str = "krikbuzz_live"
 
+    # Redis Pub/Sub (G1 cross-instance WebSocket fan-out; optional for single-instance fallback)
+    REDIS_URL: str = ""
+    REDIS_CHANNEL_PREFIX: str = "krikbuzz:events"
+    REDIS_CONNECT_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0, le=30.0)
+    REDIS_SOCKET_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0, le=30.0)
+    REDIS_RECONNECT_MIN_SECONDS: float = Field(default=0.5, gt=0, le=30.0)
+    REDIS_RECONNECT_MAX_SECONDS: float = Field(default=15.0, gt=0, le=120.0)
+    INSTANCE_ID: str = ""
+
     # JWT Authentication (HS256 strictly enforced)
     JWT_SECRET_KEY: str = Field(..., min_length=32)
     JWT_ALGORITHM: Literal["HS256"] = "HS256"
@@ -73,7 +82,15 @@ class Settings(BaseSettings):
     SEED_ADMIN_EMAIL: str = ""
     SEED_ADMIN_PASSWORD: str = ""
 
-    @field_validator("SEED_ADMIN_EMAIL", "SEED_ADMIN_PASSWORD", "GEMINI_API_KEY", mode="before")
+    @field_validator(
+        "SEED_ADMIN_EMAIL",
+        "SEED_ADMIN_PASSWORD",
+        "GEMINI_API_KEY",
+        "REDIS_URL",
+        "REDIS_CHANNEL_PREFIX",
+        "INSTANCE_ID",
+        mode="before",
+    )
     @classmethod
     def strip_strings(cls, value: object) -> str:
         if value is None:

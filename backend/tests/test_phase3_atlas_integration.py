@@ -156,6 +156,7 @@ async def test_atlas_backend_restart_resumes_simulator_without_duplicates(atlas_
         JWT_SECRET_KEY=base_settings.JWT_SECRET_KEY,
         SIMULATOR_ENABLED=True,
         SIMULATOR_INTERVAL_SECONDS=0.15,
+        REDIS_URL="",
         LOG_LEVEL="WARNING",
     )
 

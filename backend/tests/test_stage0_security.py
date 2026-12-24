@@ -41,6 +41,7 @@ def _make_app(fake_db: FakeDatabase, **settings_overrides):
         SEED_ADMIN_EMAIL=TEST_ADMIN_EMAIL,
         SEED_ADMIN_PASSWORD=TEST_ADMIN_PASSWORD,
         SIMULATOR_ENABLED=False,
+        REDIS_URL="",
         LOG_LEVEL="WARNING",
         WS_AUTH_TIMEOUT_SECONDS=0.25,
     )

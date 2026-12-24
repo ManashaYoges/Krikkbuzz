@@ -36,6 +36,8 @@ def _make_sync_app(fake_db: FakeDatabase):
         SEED_ADMIN_EMAIL=TEST_ADMIN_EMAIL,
         SEED_ADMIN_PASSWORD=TEST_ADMIN_PASSWORD,
         SIMULATOR_ENABLED=False,
+        COMMENTARY_ENABLED=False,
+        REDIS_URL="",
         LOG_LEVEL="WARNING",
     )
     db_manager = FakeDatabaseManager(fake_db)
