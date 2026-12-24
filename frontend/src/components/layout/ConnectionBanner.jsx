@@ -37,6 +37,18 @@ export function ConnectionStatusBadge({ status, pollingActive = false }) {
     );
   }
 
+  if (status === 'offline_cached') {
+    return (
+      <span
+        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/40"
+        aria-live="polite"
+      >
+        <WifiOff className="h-3 w-3" aria-hidden="true" />
+        Offline (Cached)
+      </span>
+    );
+  }
+
   if (status === 'auth_required') {
     return (
       <span
@@ -61,6 +73,7 @@ export function ConnectionStatusBadge({ status, pollingActive = false }) {
 }
 
 export function ConnectionBanner({ status, pollingActive, reconnectAttempt, wsError, resyncNotice }) {
+  if (status === 'offline_cached') return null;
   if (status === 'live' && !resyncNotice) return null;
 
   if (status === 'auth_required') {

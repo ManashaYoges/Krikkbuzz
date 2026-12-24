@@ -3,6 +3,7 @@ import { LogOut, Menu, Shield, User, X, Radio } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { Link, useRouter } from '../../context/RouterContext';
 import { getDisplayName } from '../../utils/formatters';
+import { InstallAppButton } from '../pwa/InstallAppButton';
 
 export function Header() {
   const { user, isAuthenticated, isAdmin, logout } = useAuth();
@@ -52,6 +53,7 @@ export function Header() {
 
         {/* Desktop auth area */}
         <div className="hidden md:flex items-center gap-3">
+          <InstallAppButton />
           {isAuthenticated ? (
             <>
               <div className="flex items-center gap-2 px-3 py-1.5 rounded-md bg-surface border border-borderline">
@@ -119,6 +121,7 @@ export function Header() {
           </nav>
 
           <div className="pt-2 border-t border-borderline flex flex-col gap-2">
+            <InstallAppButton className="w-full justify-center" />
             {isAuthenticated ? (
               <>
                 <div className="flex items-center gap-2 px-3 py-2 text-sm text-slate-200">

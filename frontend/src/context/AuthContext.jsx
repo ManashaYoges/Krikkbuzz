@@ -64,6 +64,21 @@ export function AuthProvider({ children }) {
     tokenRef.current = null;
     setSession(null);
     saveSession(null);
+    // Remove user-specific prediction caches on logout or expiry so account switches never leak data.
+    try {
+      const keysToRemove = [];
+      for (let i = 0; i < window.sessionStorage.length; i += 1) {
+        const key = window.sessionStorage.key(i);
+        if (key && key.startsWith('krikbuzz_predictions_')) {
+          keysToRemove.push(key);
+        }
+      }
+      for (const key of keysToRemove) {
+        window.sessionStorage.removeItem(key);
+      }
+    } catch {
+      // Ignore storage failures.
+    }
     if (notice) {
       setAuthNotice(notice);
     }

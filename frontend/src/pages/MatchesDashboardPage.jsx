@@ -3,26 +3,54 @@ import { AlertCircle, ArrowRight, RefreshCw, Tv } from 'lucide-react';
 import { listMatches } from '../api/endpoints';
 import { Link } from '../context/RouterContext';
 import { formatRunRate, getOversLabel } from '../utils/formatters';
+import { loadMatchesSnapshot, saveMatchesSnapshot } from '../utils/offlineScorecard';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { Spinner } from '../components/layout/Spinner';
+import { OfflineStatusBanner } from '../components/pwa/OfflineStatusBanner';
 
 export function MatchesDashboardPage() {
+  const isOnline = useOnlineStatus();
   const [matches, setMatches] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [isOfflineCached, setIsOfflineCached] = useState(false);
+  const [cachedAt, setCachedAt] = useState(null);
 
   const loadMatches = useCallback(async (signal) => {
     setLoading(true);
     setError(null);
     try {
       const response = await listMatches({ signal });
-      setMatches(Array.isArray(response?.matches) ? response.matches : []);
+      const list = Array.isArray(response?.matches) ? response.matches : [];
+      setMatches(list);
+      setIsOfflineCached(false);
+      setCachedAt(null);
+      if (list.length > 0) {
+        saveMatchesSnapshot(list);
+      }
     } catch (err) {
       if (err?.name === 'AbortError') return;
-      setError(err?.message || 'Unable to load matches right now.');
+      const cached = loadMatchesSnapshot();
+      if (cached?.matches?.length) {
+        setMatches(cached.matches);
+        setIsOfflineCached(true);
+        setCachedAt(cached.cachedAt);
+        setError(null);
+      } else {
+        setIsOfflineCached(false);
+        setCachedAt(null);
+        setError(err?.message || 'Unable to load matches right now.');
+      }
     } finally {
       setLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (isOnline && isOfflineCached) {
+      loadMatches();
+    }
+  }, [isOnline, isOfflineCached, loadMatches]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -55,6 +83,14 @@ export function MatchesDashboardPage() {
           Refresh
         </button>
       </div>
+
+      <OfflineStatusBanner
+        isOnline={isOnline}
+        isCached={isOfflineCached}
+        cachedAt={cachedAt}
+        onRetry={() => loadMatches()}
+        retrying={loading}
+      />
 
       {loading ? (
         <div className="kb-card p-12 flex items-center justify-center">
@@ -103,7 +139,11 @@ export function MatchesDashboardPage() {
                     <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
                       {match.format || 'Match'} • Innings {match.innings || 1}
                     </span>
-                    {isLive ? (
+                    {isOfflineCached || !isOnline ? (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold uppercase bg-amber-500/15 text-amber-300 border border-amber-500/40">
+                        Cached
+                      </span>
+                    ) : isLive ? (
                       <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-accent/15 text-accent border border-accent/40">
                         <span className="h-1.5 w-1.5 rounded-full bg-accent animate-live-pulse" aria-hidden="true" />
                         Live

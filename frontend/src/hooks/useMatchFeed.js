@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getCommentaryHistory, getLeaderboard, getMatchBalls, listMatches } from '../api/endpoints';
 import { useMatchSocket } from './useMatchSocket';
 import { safeJsonParse } from '../utils/formatters';
+import { loadScorecardSnapshot, saveMatchesSnapshot, saveScorecardSnapshot } from '../utils/offlineScorecard';
 
 const MAX_DISPLAY_BALLS = 200;
 
@@ -90,6 +91,8 @@ export function useMatchFeed({ matchId, token = null, userId = null }) {
   const [error, setError] = useState(null);
   const [resyncNotice, setResyncNotice] = useState(null);
   const [initialLastSeq, setInitialLastSeq] = useState(0);
+  const [isOfflineCached, setIsOfflineCached] = useState(false);
+  const [cachedAt, setCachedAt] = useState(null);
 
   const ballsMapRef = useRef(new Map());
   const chatIdsRef = useRef(new Set());
@@ -218,10 +221,19 @@ export function useMatchFeed({ matchId, token = null, userId = null }) {
       const found = (matchesResp?.matches || []).find((m) => m.id === matchId);
       if (!found) {
         setMatch(null);
+        setIsOfflineCached(false);
+        setCachedAt(null);
         setError(`Match "${matchId}" was not found.`);
         setLoading(false);
         return;
       }
+
+      if (Array.isArray(matchesResp?.matches)) {
+        saveMatchesSnapshot(matchesResp.matches);
+      }
+      saveScorecardSnapshot(found);
+      setIsOfflineCached(false);
+      setCachedAt(null);
 
       const baselineSince = Math.max(0, (found.last_seq || 0) - 60);
       const ballsResp = await getMatchBalls(matchId, { since: baselineSince, limit: 200, signal }).catch(() => null);
@@ -256,7 +268,18 @@ export function useMatchFeed({ matchId, token = null, userId = null }) {
       }
     } catch (err) {
       if (err?.name === 'AbortError') return;
-      setError(err?.message || 'Failed to load match details.');
+      // Offline / network fallback: show the last cached public scorecard (clearly marked stale).
+      const cached = loadScorecardSnapshot(matchId);
+      if (cached?.match) {
+        setMatch(cached.match);
+        setIsOfflineCached(true);
+        setCachedAt(cached.cachedAt);
+        setError(null);
+      } else {
+        setIsOfflineCached(false);
+        setCachedAt(null);
+        setError(err?.message || 'Failed to load match details.');
+      }
     } finally {
       setLoading(false);
     }
@@ -456,10 +479,17 @@ export function useMatchFeed({ matchId, token = null, userId = null }) {
     [mergeIncomingBall]
   );
 
+  // Persist latest public scorecard whenever live updates advance the match state.
+  useEffect(() => {
+    if (match && !isOfflineCached) {
+      saveScorecardSnapshot(match);
+    }
+  }, [match, isOfflineCached]);
+
   const socket = useMatchSocket({
     matchId,
     token,
-    enabled: Boolean(matchId && !loading && !error),
+    enabled: Boolean(matchId && !loading && !error && !isOfflineCached),
     initialLastSeq,
     onEvent: handleWsEvent,
     onPollBalls: handlePollBalls,
@@ -503,8 +533,10 @@ export function useMatchFeed({ matchId, token = null, userId = null }) {
     loading,
     error,
     resyncNotice,
-    connectionStatus: socket.status,
-    pollingActive: socket.pollingActive,
+    isOfflineCached,
+    cachedAt,
+    connectionStatus: isOfflineCached ? 'offline_cached' : socket.status,
+    pollingActive: isOfflineCached ? false : socket.pollingActive,
     reconnectAttempt: socket.reconnectAttempt,
     wsError: socket.lastError,
     reload: loadInitialData,

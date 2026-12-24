@@ -1,10 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AlertCircle, ArrowLeft, RotateCw } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { Link } from '../context/RouterContext';
 import { useMatchFeed } from '../hooks/useMatchFeed';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { ConnectionBanner } from '../components/layout/ConnectionBanner';
 import { Spinner } from '../components/layout/Spinner';
+import { OfflineStatusBanner } from '../components/pwa/OfflineStatusBanner';
 import { ScoreboardCard } from '../components/scoreboard/ScoreboardCard';
 import { RecentBallsStrip } from '../components/scoreboard/RecentBallsStrip';
 import { MatchStatsCard } from '../components/scoreboard/MatchStatsCard';
@@ -27,12 +29,24 @@ const SIDEBAR_TABS = [
 export function LiveMatchPage({ matchId }) {
   const { token, user } = useAuth();
   const [mobileTab, setMobileTab] = useState('predict');
+  const isOnline = useOnlineStatus();
 
   const feed = useMatchFeed({
     matchId,
     token,
     userId: user?.id || null,
   });
+
+  // Automatically refresh cached scorecard when connectivity returns.
+  useEffect(() => {
+    if (isOnline && feed.isOfflineCached) {
+      feed.reload();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOnline]);
+
+  const effectiveStatus =
+    !isOnline || feed.isOfflineCached ? 'offline_cached' : feed.connectionStatus;
 
   if (feed.loading) {
     return (
@@ -77,8 +91,16 @@ export function LiveMatchPage({ matchId }) {
         <WicketAlertsButton matchId={matchId} />
       </div>
 
+      <OfflineStatusBanner
+        isOnline={isOnline}
+        isCached={feed.isOfflineCached}
+        cachedAt={feed.cachedAt}
+        onRetry={() => feed.reload()}
+        retrying={feed.loading}
+      />
+
       <ConnectionBanner
-        status={feed.connectionStatus}
+        status={effectiveStatus}
         pollingActive={feed.pollingActive}
         reconnectAttempt={feed.reconnectAttempt}
         wsError={feed.wsError}
@@ -87,7 +109,7 @@ export function LiveMatchPage({ matchId }) {
 
       <ScoreboardCard
         match={feed.match}
-        connectionStatus={feed.connectionStatus}
+        connectionStatus={effectiveStatus}
         pollingActive={feed.pollingActive}
         flashKey={feed.lastBallFlashSeq}
       />
