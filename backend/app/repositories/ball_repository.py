@@ -111,6 +111,25 @@ class BallRepository:
         )
         return await cursor.to_list(length=1000)
 
+    async def get_balls_for_innings(
+        self,
+        match_id: str,
+        cycle: int,
+        innings: int,
+    ) -> list[dict[str, Any]]:
+        """Return all persisted balls strictly matching ``(match_id, cycle, innings)``."""
+        cursor = (
+            self._collection.find(
+                {
+                    "match_id": match_id,
+                    "cycle": int(cycle),
+                    "innings": int(innings),
+                }
+            )
+            .sort([("seq", ASCENDING)])
+        )
+        return await cursor.to_list(length=1000)
+
     async def get_latest_ball(self, match_id: str) -> dict[str, Any] | None:
         """Return the highest-``seq`` persisted ball for a match, or ``None``."""
         docs = await self.get_latest_balls(match_id, limit=1)

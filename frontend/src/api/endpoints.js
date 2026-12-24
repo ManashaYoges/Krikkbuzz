@@ -77,6 +77,17 @@ export function askMatch(matchId, { question }) {
   });
 }
 
+export function getInningsSummary(matchId, { innings, cycle, signal } = {}) {
+  const params = new URLSearchParams();
+  if (innings !== undefined && innings !== null) params.set('innings', String(innings));
+  if (cycle !== undefined && cycle !== null) params.set('cycle', String(cycle));
+  const query = params.toString();
+  return apiRequest(
+    `/api/matches/${encodeURIComponent(matchId)}/innings-summary${query ? `?${query}` : ''}`,
+    { auth: false, signal }
+  );
+}
+
 export function simulateDelivery(matchId, payload = {}) {
   return apiRequest(`/api/matches/${encodeURIComponent(matchId)}/simulate`, {
     method: 'POST',

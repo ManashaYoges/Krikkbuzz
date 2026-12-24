@@ -101,3 +101,84 @@ class CommentaryStatusSummary(BaseModel):
 
     recovered_count: int
     status: Literal["scheduled", "idle"]
+
+
+InningsSummaryStatus = Literal["ready", "empty", "insufficient_data"]
+
+
+class InningsSummaryModelOutput(BaseModel):
+    """Structured JSON output expected from Gemini for AI innings summary (G2)."""
+
+    highlights: list[str] = Field(..., min_length=3, max_length=3)
+
+
+class InningsSummaryTeam(BaseModel):
+    """Team code and display name included in an innings summary."""
+
+    code: str
+    name: str
+
+
+class InningsSummaryBatterStat(BaseModel):
+    """Top batter statistics computed deterministically in Python."""
+
+    batter: str
+    runs: int
+    balls_faced: int
+    fours: int
+    sixes: int
+    dismissed: bool
+
+
+class InningsSummaryBowlerStat(BaseModel):
+    """Best bowler statistics computed deterministically in Python."""
+
+    bowler: str
+    runs_conceded: int
+    wickets: int
+    overs_display: str
+
+
+class InningsSummaryOverStat(BaseModel):
+    """Highest-scoring over statistics computed deterministically in Python."""
+
+    over: int
+    runs: int
+    wickets: int
+    legal_balls: int
+
+
+class InningsSummaryStats(BaseModel):
+    """Deterministic innings statistics computed exclusively in Python."""
+
+    runs: int
+    wickets: int
+    overs_display: str
+    run_rate: float
+    fours: int
+    sixes: int
+    extras: int
+    deliveries_count: int
+    top_batter: InningsSummaryBatterStat | None = None
+    best_bowler: InningsSummaryBowlerStat | None = None
+    highest_over: InningsSummaryOverStat | None = None
+
+
+class InningsSummaryResponse(BaseModel):
+    """Response schema for ``GET /api/matches/{id}/innings-summary``."""
+
+    match_id: str
+    cycle: int
+    innings: int
+    status: InningsSummaryStatus
+    innings_complete: bool
+    batting_team: InningsSummaryTeam | None = None
+    bowling_team: InningsSummaryTeam | None = None
+    highlights: list[str] = Field(default_factory=list)
+    stats: InningsSummaryStats | None = None
+    grounded_on_seq: int
+    deliveries_count: int
+    model: str | None = None
+    cached: bool = False
+    message: str | None = None
+    generated_at: datetime | None = None

@@ -12,10 +12,12 @@ from app.models.ai import (
     AskResponse,
     CommentaryHistoryResponse,
     CommentaryItem,
+    InningsSummaryResponse,
 )
 from app.models.auth import UserPublic
 from app.repositories.ball_repository import BallRepository
 from app.services.ask_service import AskService
+from app.services.innings_summary_service import InningsSummaryService
 from app.services.match_service import MatchService
 
 router = APIRouter(prefix="/api/matches", tags=["ai"])
@@ -24,6 +26,11 @@ router = APIRouter(prefix="/api/matches", tags=["ai"])
 def get_ask_service(request: Request) -> AskService:
     """Return the app-scoped ``AskService`` initialized during app setup."""
     return request.app.state.ask_service
+
+
+def get_innings_summary_service(request: Request) -> InningsSummaryService:
+    """Return the app-scoped ``InningsSummaryService`` initialized during app setup."""
+    return request.app.state.innings_summary_service
 
 
 def get_match_service(request: Request) -> MatchService:
@@ -108,3 +115,18 @@ async def ask_the_match(
     limiter: SlidingWindowRateLimiter = request.app.state.ask_limiter
     limiter.check_and_record(f"ask:{current_user.id}")
     return await ask_service.ask(match_id, payload)
+
+
+@router.get(
+    "/{match_id}/innings-summary",
+    response_model=InningsSummaryResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def get_innings_summary(
+    match_id: str,
+    innings: int | None = Query(default=None, ge=1, le=2, description="Optional innings filter (1 or 2)"),
+    cycle: int | None = Query(default=None, ge=1, description="Optional match cycle filter"),
+    summary_service: InningsSummaryService = Depends(get_innings_summary_service),
+) -> InningsSummaryResponse:
+    """Return 3 grounded AI highlights for the requested match innings (cached in MongoDB)."""
+    return await summary_service.get_summary(match_id, innings=innings, cycle=cycle)

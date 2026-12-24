@@ -8,6 +8,7 @@ import { Spinner } from '../components/layout/Spinner';
 import { ScoreboardCard } from '../components/scoreboard/ScoreboardCard';
 import { RecentBallsStrip } from '../components/scoreboard/RecentBallsStrip';
 import { MatchStatsCard } from '../components/scoreboard/MatchStatsCard';
+import { InningsHighlightsCard } from '../components/scoreboard/InningsHighlightsCard';
 import { BallFeed } from '../components/feed/BallFeed';
 import { PredictionPanel } from '../components/predictions/PredictionPanel';
 import { LeaderboardPanel } from '../components/predictions/LeaderboardPanel';
@@ -151,6 +152,7 @@ export function LiveMatchPage({ matchId }) {
       {/* Main 2-column broadcast layout on desktop */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         <div className="lg:col-span-7 xl:col-span-8 space-y-5 min-w-0">
+          <InningsHighlightsCard match={feed.match} />
           <BallFeed balls={feed.balls} />
           <MatchStatsCard match={feed.match} />
         </div>

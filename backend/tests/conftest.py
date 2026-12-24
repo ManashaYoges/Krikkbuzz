@@ -27,12 +27,14 @@ from app.models.auth import UserPublic
 from app.models.chat import ModerationDecision
 from app.repositories.ball_repository import BallRepository
 from app.repositories.chat_repository import ChatRepository
+from app.repositories.innings_summary_repository import InningsSummaryRepository
 from app.repositories.leaderboard_repository import LeaderboardRepository
 from app.repositories.match_repository import MatchRepository
 from app.repositories.prediction_repository import PredictionRepository
 from app.services.ask_service import AskService
 from app.services.chat_service import ChatService
 from app.services.commentary_worker import CommentaryWorker
+from app.services.innings_summary_service import InningsSummaryService
 from app.services.match_service import MatchService
 from app.services.prediction_service import PredictionService
 from app.ws.manager import ConnectionManager
@@ -150,6 +152,7 @@ class FakeSession:
                 "leaderboard",
                 "chat_messages",
                 "chat_rate_limits",
+                "innings_summaries",
             )
         }
 
@@ -292,6 +295,7 @@ class FakeDatabase:
         self.leaderboard = FakeCollection("leaderboard", self)
         self.chat_messages = FakeCollection("chat_messages", self)
         self.chat_rate_limits = FakeCollection("chat_rate_limits", self)
+        self.innings_summaries = FakeCollection("innings_summaries", self)
 
     async def command(self, name: str) -> dict[str, Any]:
         if name == "ping":
@@ -425,12 +429,30 @@ async def app(test_settings: Settings, fake_db: FakeDatabase):
                 cited_seqs=[match_context["grounded_on_seq"]] if match_context["grounded_on_seq"] else [],
             )
 
+    class _MockInningsSummaryProvider:
+        model_name = "mock-gemini-3.5-flash-lite"
+
+        async def generate_innings_highlights(self, ctx: dict) -> list[str]:
+            st = ctx["stats"]
+            team = ctx["batting_team"]["name"]
+            return [
+                f"{team} reached {st['runs']}/{st['wickets']} in {st['overs_display']} overs.",
+                f"Run rate stands at {st['run_rate']:.2f} across {st['deliveries_count']} deliveries.",
+                f"Extras contributed {st['extras']} runs in innings {ctx['innings']}.",
+            ]
+
     commentary_worker = CommentaryWorker(
         ball_repo,
         _MockCommentaryProvider(),
         ws_manager=ws_manager,
     )
     ask_service = AskService(match_repo, ball_repo, _MockAskProvider())
+    innings_summary_service = InningsSummaryService(
+        match_repo,
+        ball_repo,
+        InningsSummaryRepository(fake_db),
+        _MockInningsSummaryProvider(),
+    )
 
     await match_service.ensure_demo_match()
     await prediction_service.reconcile_pending_predictions("demo")
@@ -441,6 +463,7 @@ async def app(test_settings: Settings, fake_db: FakeDatabase):
     application.state.chat_service = chat_service
     application.state.commentary_worker = commentary_worker
     application.state.ask_service = ask_service
+    application.state.innings_summary_service = innings_summary_service
     yield application
     await ws_manager.close_all()
     await db_manager.close()

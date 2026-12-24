@@ -25,13 +25,19 @@ from app.core.rate_limit import SlidingWindowRateLimiter
 from app.core.seed import seed_admin_user
 from app.repositories.ball_repository import BallRepository
 from app.repositories.chat_repository import ChatRepository
+from app.repositories.innings_summary_repository import InningsSummaryRepository
 from app.repositories.leaderboard_repository import LeaderboardRepository
 from app.repositories.match_repository import MatchRepository
 from app.repositories.prediction_repository import PredictionRepository
-from app.services.ai_service import GeminiAskService, GeminiCommentaryService
+from app.services.ai_service import (
+    GeminiAskService,
+    GeminiCommentaryService,
+    GeminiInningsSummaryService,
+)
 from app.services.ask_service import AskService
 from app.services.chat_service import ChatService
 from app.services.commentary_worker import CommentaryWorker
+from app.services.innings_summary_service import InningsSummaryService
 from app.services.match_service import MatchService
 from app.services.moderation_service import GeminiModerationService
 from app.services.prediction_service import PredictionService
@@ -96,6 +102,13 @@ def create_app(
         )
         ask_provider = GeminiAskService(settings)
         ask_service = AskService(match_repo, ball_repo, ask_provider)
+        innings_summary_provider = GeminiInningsSummaryService(settings)
+        innings_summary_service = InningsSummaryService(
+            match_repo,
+            ball_repo,
+            InningsSummaryRepository(db),
+            innings_summary_provider,
+        )
         match_service = MatchService(
             match_repo,
             ball_repo,
@@ -126,6 +139,7 @@ def create_app(
         app.state.chat_service = chat_service
         app.state.commentary_worker = commentary_worker
         app.state.ask_service = ask_service
+        app.state.innings_summary_service = innings_summary_service
         app.state.simulator = simulator
 
         if await db_manager.ping():
@@ -175,6 +189,7 @@ def create_app(
     app.state.chat_service = None
     app.state.commentary_worker = None
     app.state.ask_service = None
+    app.state.innings_summary_service = None
     app.state.simulator = None
     app.state.signup_limiter = SlidingWindowRateLimiter(
         max_requests=settings.AUTH_SIGNUP_RATE_LIMIT,

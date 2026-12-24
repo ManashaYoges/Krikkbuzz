@@ -141,7 +141,14 @@ async def ensure_indexes(db: Any) -> None:
         name="idx_chat_match_user_created",
     )
 
-    logger.info("MongoDB indexes ensured across all 6 collections")
+    # innings_summaries (G2 cached AI innings highlights)
+    await db.innings_summaries.create_index(
+        [("match_id", ASCENDING), ("cycle", ASCENDING), ("innings", ASCENDING)],
+        unique=True,
+        name="uq_innings_summaries_match_cycle_innings",
+    )
+
+    logger.info("MongoDB indexes ensured across all 7 collections")
 
 
 def create_db_manager(settings: Settings) -> DatabaseManager:

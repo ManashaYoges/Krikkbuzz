@@ -482,6 +482,80 @@ Validation:
 
 ---
 
+## 10c. `GET /api/matches/{id}/innings-summary`
+
+**Auth:** Public  
+**Query Parameters:**
+- `innings` (int, optional, `1` or `2`): Target innings. Defaults to the match's active innings.
+- `cycle` (int, optional, min `1`): Target match cycle. When omitted and the requested innings differs from the active innings, resolves to the most recent prior cycle for that innings.
+
+**Grounding & Caching Rules:**
+- Reads actual persisted balls strictly matching `(match_id, cycle, innings)` and computes all team, batter, bowler, and highest-over statistics deterministically in Python.
+- Returns `200 OK` with `status: "empty"` (`0` deliveries) or `status: "insufficient_data"` (`1..2` deliveries) and `highlights: []` without calling Gemini or manufacturing highlights.
+- When `deliveries_count >= 3`, asks Gemini for **exactly 3** concise highlights and strictly validates output (exact count, distinct highlights, no invented numbers/players/events, no shot types/weather/fielding/partnership fabrications).
+- Validated summaries are cached in MongoDB `innings_summaries` uniquely keyed by `(match_id, cycle, innings)` and automatically recomputed when `grounded_on_seq`, `deliveries_count`, or `innings_complete` changes.
+- Concurrent requests for the same innings serialize behind a per-`(match_id, cycle, innings)` lock so Gemini is called at most once. Generation never acquires `MatchService` locks and never blocks live scoring or broadcasts.
+
+**Response `200 OK` (`status: "ready"`):**
+```json
+{
+  "match_id": "demo",
+  "cycle": 1,
+  "innings": 1,
+  "status": "ready",
+  "innings_complete": false,
+  "batting_team": { "code": "IND", "name": "India" },
+  "bowling_team": { "code": "AUS", "name": "Australia" },
+  "highlights": [
+    "India reached 42/1 in 5.0 overs at a run rate of 8.40.",
+    "R. Sharma top-scored with 24 runs off 16 balls including 3 fours.",
+    "M. Starc bowled R. Sharma in over 4 (3.2)."
+  ],
+  "stats": {
+    "runs": 42,
+    "wickets": 1,
+    "overs_display": "5.0",
+    "run_rate": 8.4,
+    "fours": 4,
+    "sixes": 1,
+    "extras": 2,
+    "deliveries_count": 31,
+    "top_batter": {
+      "batter": "R. Sharma",
+      "runs": 24,
+      "balls_faced": 16,
+      "fours": 3,
+      "sixes": 0,
+      "dismissed": true
+    },
+    "best_bowler": {
+      "bowler": "M. Starc",
+      "runs_conceded": 14,
+      "wickets": 1,
+      "overs_display": "2.0"
+    },
+    "highest_over": {
+      "over": 2,
+      "runs": 14,
+      "wickets": 0,
+      "legal_balls": 6
+    }
+  },
+  "grounded_on_seq": 31,
+  "deliveries_count": 31,
+  "model": "gemini-3.5-flash-lite",
+  "cached": false,
+  "message": null,
+  "generated_at": "2026-12-24T07:45:00Z"
+}
+```
+
+**Response `200 OK` (`status: "empty"` / `"insufficient_data"`):** returns `highlights: []` and a clear explanatory `message`.
+
+**Errors:** `404` match not found (`MATCH_NOT_FOUND`), `422` invalid query parameters (`VALIDATION_ERROR`), `503` AI provider unavailable/timed out/rejected output (`INNINGS_SUMMARY_UNAVAILABLE` — never leaks prompts, credentials, or raw provider errors).
+
+---
+
 ## 11. `POST /api/matches/{id}/simulate`
 
 **Auth:** Required (**`admin` role only**)
