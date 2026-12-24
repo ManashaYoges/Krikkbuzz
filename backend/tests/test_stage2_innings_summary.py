@@ -331,6 +331,9 @@ async def test_innings_summary_ready_cached_invalidated_and_consistent_with_ball
 async def test_innings_summary_concurrent_requests_call_provider_once(app) -> None:
     started = asyncio.Event()
     release = asyncio.Event()
+    all_read = asyncio.Event()
+    reads_completed = 0
+    num_requests = 5
 
     async def slow_handler(ctx: dict[str, Any]) -> list[str]:
         started.set()
@@ -344,28 +347,54 @@ async def test_innings_summary_concurrent_requests_call_provider_once(app) -> No
     for et in ("four", "six", "dot"):
         await ms.record_ball("demo", SimulateBallRequest(event_type=et))
 
-    async with _client(app) as client:
-        tasks = [
-            asyncio.create_task(client.get("/api/matches/demo/innings-summary"))
-            for _ in range(5)
-        ]
-        await asyncio.wait_for(started.wait(), timeout=2.0)
+    # Deterministic barrier: ensure all 5 concurrent requests read the seq=3
+    # snapshot before injecting seq=4 to verify non-blocking live scoring.
+    ball_repo = app.state.ball_repo
+    orig_get_balls = ball_repo.get_balls_for_innings
 
-        # Verify live ball ingestion is NOT blocked while summary generation waits!
-        r_live = await asyncio.wait_for(
-            ms.record_ball("demo", SimulateBallRequest(event_type="dot")),
-            timeout=1.0,
-        )
-        assert r_live.ball.seq == 4
+    async def synchronized_get_balls(match_id: str, cycle: int, innings: int):
+        nonlocal reads_completed
+        docs = await orig_get_balls(match_id, cycle, innings)
+        reads_completed += 1
+        if reads_completed >= num_requests:
+            all_read.set()
+        return docs
 
-        release.set()
-        responses = await asyncio.gather(*tasks)
+    ball_repo.get_balls_for_innings = synchronized_get_balls
+    try:
+        async with _client(app) as client:
+            tasks = [
+                asyncio.create_task(client.get("/api/matches/demo/innings-summary"))
+                for _ in range(num_requests)
+            ]
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            await asyncio.wait_for(all_read.wait(), timeout=2.0)
 
-    assert all(r.status_code == 200 for r in responses)
-    assert provider.calls == 1
-    highlights_set = {tuple(r.json()["highlights"]) for r in responses}
-    assert len(highlights_set) == 1
-    assert sum(1 for r in responses if r.json()["cached"] is True) == 4
+            # Verify live ball ingestion is NOT blocked while summary generation waits!
+            r_live = await asyncio.wait_for(
+                ms.record_ball("demo", SimulateBallRequest(event_type="dot")),
+                timeout=1.0,
+            )
+            assert r_live.ball.seq == 4
+
+            release.set()
+            responses = await asyncio.gather(*tasks)
+
+            assert all(r.status_code == 200 for r in responses)
+            assert provider.calls == 1
+            highlights_set = {tuple(r.json()["highlights"]) for r in responses}
+            assert len(highlights_set) == 1
+            assert all(r.json()["grounded_on_seq"] == 3 for r in responses)
+            assert sum(1 for r in responses if r.json()["cached"] is True) == 4
+
+            # Subsequent request sees seq=4 and cleanly invalidates & recomputes.
+            r_after = await client.get("/api/matches/demo/innings-summary")
+            assert r_after.status_code == 200
+            assert r_after.json()["cached"] is False
+            assert r_after.json()["grounded_on_seq"] == 4
+            assert provider.calls == 2
+    finally:
+        ball_repo.get_balls_for_innings = orig_get_balls
 
 
 async def test_innings_summary_isolates_innings_1_and_innings_2_after_rollover(app) -> None:

@@ -95,3 +95,23 @@ export function simulateDelivery(matchId, payload = {}) {
     body: payload,
   });
 }
+
+export function getPushConfig({ signal } = {}) {
+  return apiRequest('/api/push/config', { auth: false, signal });
+}
+
+export function registerPushSubscription({ endpoint, keys, matchId = null }) {
+  return apiRequest('/api/push/subscriptions', {
+    method: 'POST',
+    auth: true,
+    body: { endpoint, keys, match_id: matchId },
+  });
+}
+
+export function removePushSubscription({ endpoint }) {
+  return apiRequest('/api/push/subscriptions', {
+    method: 'DELETE',
+    auth: true,
+    body: { endpoint },
+  });
+}

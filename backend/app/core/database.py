@@ -148,7 +148,27 @@ async def ensure_indexes(db: Any) -> None:
         name="uq_innings_summaries_match_cycle_innings",
     )
 
-    logger.info("MongoDB indexes ensured across all 7 collections")
+    # push_subscriptions & push_notifications_sent (B1 wicket Web Push)
+    await db.push_subscriptions.create_index(
+        [("endpoint", ASCENDING)],
+        unique=True,
+        name="uq_push_subscriptions_endpoint",
+    )
+    await db.push_subscriptions.create_index(
+        [("user_id", ASCENDING)],
+        name="idx_push_subscriptions_user",
+    )
+    await db.push_subscriptions.create_index(
+        [("match_id", ASCENDING)],
+        name="idx_push_subscriptions_match",
+    )
+    await db.push_notifications_sent.create_index(
+        [("event_id", ASCENDING)],
+        unique=True,
+        name="uq_push_notifications_event_id",
+    )
+
+    logger.info("MongoDB indexes ensured across all 9 collections")
 
 
 def create_db_manager(settings: Settings) -> DatabaseManager:

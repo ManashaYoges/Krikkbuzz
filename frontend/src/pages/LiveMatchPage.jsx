@@ -15,6 +15,7 @@ import { LeaderboardPanel } from '../components/predictions/LeaderboardPanel';
 import { ChatPanel } from '../components/chat/ChatPanel';
 import { AskMatchPanel } from '../components/ask/AskMatchPanel';
 import { AdminSimulatePanel } from '../components/admin/AdminSimulatePanel';
+import { WicketAlertsButton } from '../components/notifications/WicketAlertsButton';
 
 const SIDEBAR_TABS = [
   { id: 'predict', label: 'Predict' },
@@ -65,7 +66,7 @@ export function LiveMatchPage({ matchId }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <Link
           to="/"
           className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium text-slate-400 hover:text-white transition-colors"
@@ -73,6 +74,7 @@ export function LiveMatchPage({ matchId }) {
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
           All Matches
         </Link>
+        <WicketAlertsButton matchId={matchId} />
       </div>
 
       <ConnectionBanner

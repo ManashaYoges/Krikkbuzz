@@ -16,6 +16,7 @@ from app.api.routes.chat import router as chat_router
 from app.api.routes.health import router as health_router
 from app.api.routes.matches import router as matches_router
 from app.api.routes.predictions import router as predictions_router
+from app.api.routes.push import router as push_router
 from app.api.routes.ws import router as ws_router
 from app.core.config import Settings, get_settings
 from app.core.database import DatabaseManager, create_db_manager, ensure_indexes
@@ -29,6 +30,7 @@ from app.repositories.innings_summary_repository import InningsSummaryRepository
 from app.repositories.leaderboard_repository import LeaderboardRepository
 from app.repositories.match_repository import MatchRepository
 from app.repositories.prediction_repository import PredictionRepository
+from app.repositories.push_repository import PushSubscriptionRepository
 from app.services.ai_service import (
     GeminiAskService,
     GeminiCommentaryService,
@@ -41,6 +43,8 @@ from app.services.innings_summary_service import InningsSummaryService
 from app.services.match_service import MatchService
 from app.services.moderation_service import GeminiModerationService
 from app.services.prediction_service import PredictionService
+from app.services.push_service import PyWebPushProvider
+from app.services.push_worker import WicketPushWorker
 from app.services.simulator_service import DemoSimulatorService
 from app.ws.manager import ConnectionManager
 from app.ws.redis_bus import RedisEventBus
@@ -109,13 +113,29 @@ def create_app(
             InningsSummaryRepository(db),
             innings_summary_provider,
         )
+        push_repo = PushSubscriptionRepository(db)
+        push_provider = PyWebPushProvider(settings)
+        push_worker = WicketPushWorker(
+            match_repo,
+            ball_repo,
+            push_repo,
+            push_provider,
+            max_queue_size=settings.PUSH_QUEUE_MAXSIZE,
+        )
+
+        def _on_ball_persisted(match_id: str, seq: int) -> None:
+            if settings.COMMENTARY_ENABLED:
+                commentary_worker.enqueue(match_id, seq)
+            if push_worker.enabled:
+                push_worker.enqueue_ball(match_id, seq)
+
         match_service = MatchService(
             match_repo,
             ball_repo,
             ws_manager=ws_manager,
             client=db_manager.client,
             prediction_service=prediction_service,
-            on_ball_persisted=commentary_worker.enqueue if settings.COMMENTARY_ENABLED else None,
+            on_ball_persisted=_on_ball_persisted,
         )
         prediction_service.bind_match_service(match_service)
         moderation_service = GeminiModerationService(settings)
@@ -140,6 +160,8 @@ def create_app(
         app.state.commentary_worker = commentary_worker
         app.state.ask_service = ask_service
         app.state.innings_summary_service = innings_summary_service
+        app.state.push_repo = push_repo
+        app.state.push_worker = push_worker
         app.state.simulator = simulator
 
         if await db_manager.ping():
@@ -152,6 +174,8 @@ def create_app(
             if settings.COMMENTARY_ENABLED:
                 await commentary_worker.start()
                 await commentary_worker.recover_pending_commentary("demo")
+            if push_worker.enabled:
+                await push_worker.start()
             if auto_simulate:
                 await simulator.start()
         else:
@@ -165,6 +189,7 @@ def create_app(
         finally:
             await simulator.stop()
             await commentary_worker.stop()
+            await push_worker.stop()
             await event_bus.stop()
             await ws_manager.close_all()
             await db_manager.close()
@@ -190,6 +215,8 @@ def create_app(
     app.state.commentary_worker = None
     app.state.ask_service = None
     app.state.innings_summary_service = None
+    app.state.push_repo = None
+    app.state.push_worker = None
     app.state.simulator = None
     app.state.signup_limiter = SlidingWindowRateLimiter(
         max_requests=settings.AUTH_SIGNUP_RATE_LIMIT,
@@ -243,6 +270,7 @@ def create_app(
     app.include_router(predictions_router)
     app.include_router(chat_router)
     app.include_router(ai_router)
+    app.include_router(push_router)
     app.include_router(ws_router)
 
     return app

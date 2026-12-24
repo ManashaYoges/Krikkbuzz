@@ -82,6 +82,14 @@ class Settings(BaseSettings):
     SEED_ADMIN_EMAIL: str = ""
     SEED_ADMIN_PASSWORD: str = ""
 
+    # Web Push / VAPID notifications (B1; private key is backend-only)
+    PUSH_ENABLED: bool = True
+    VAPID_PUBLIC_KEY: str = ""
+    VAPID_PRIVATE_KEY: str = ""
+    VAPID_SUBJECT: str = "mailto:notifications@krikbuzz.example"
+    PUSH_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0, le=30.0)
+    PUSH_QUEUE_MAXSIZE: int = Field(default=200, ge=1, le=2000)
+
     @field_validator(
         "SEED_ADMIN_EMAIL",
         "SEED_ADMIN_PASSWORD",
@@ -89,6 +97,9 @@ class Settings(BaseSettings):
         "REDIS_URL",
         "REDIS_CHANNEL_PREFIX",
         "INSTANCE_ID",
+        "VAPID_PUBLIC_KEY",
+        "VAPID_PRIVATE_KEY",
+        "VAPID_SUBJECT",
         mode="before",
     )
     @classmethod

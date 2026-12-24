@@ -31,12 +31,14 @@ from app.repositories.innings_summary_repository import InningsSummaryRepository
 from app.repositories.leaderboard_repository import LeaderboardRepository
 from app.repositories.match_repository import MatchRepository
 from app.repositories.prediction_repository import PredictionRepository
+from app.repositories.push_repository import PushSubscriptionRepository
 from app.services.ask_service import AskService
 from app.services.chat_service import ChatService
 from app.services.commentary_worker import CommentaryWorker
 from app.services.innings_summary_service import InningsSummaryService
 from app.services.match_service import MatchService
 from app.services.prediction_service import PredictionService
+from app.services.push_worker import WicketPushWorker
 from app.ws.manager import ConnectionManager
 
 
@@ -54,6 +56,11 @@ class _InsertResult:
 class _UpdateResult:
     matched_count: int
     modified_count: int
+
+
+@dataclass
+class _DeleteResult:
+    deleted_count: int
 
 
 def _matches_query(doc: dict[str, Any], query: dict[str, Any]) -> bool:
@@ -153,6 +160,8 @@ class FakeSession:
                 "chat_messages",
                 "chat_rate_limits",
                 "innings_summaries",
+                "push_subscriptions",
+                "push_notifications_sent",
             )
         }
 
@@ -280,6 +289,13 @@ class FakeCollection:
             return _UpdateResult(matched_count=0, modified_count=1)
         return _UpdateResult(matched_count=0, modified_count=0)
 
+    async def delete_one(self, query: dict[str, Any], **kwargs: Any) -> _DeleteResult:
+        for idx, doc in enumerate(self._docs):
+            if _matches_query(doc, query):
+                del self._docs[idx]
+                return _DeleteResult(deleted_count=1)
+        return _DeleteResult(deleted_count=0)
+
 
 class FakeDatabase:
     """Minimal async database double exposing collections used by ensure_indexes."""
@@ -296,6 +312,8 @@ class FakeDatabase:
         self.chat_messages = FakeCollection("chat_messages", self)
         self.chat_rate_limits = FakeCollection("chat_rate_limits", self)
         self.innings_summaries = FakeCollection("innings_summaries", self)
+        self.push_subscriptions = FakeCollection("push_subscriptions", self)
+        self.push_notifications_sent = FakeCollection("push_notifications_sent", self)
 
     async def command(self, name: str) -> dict[str, Any]:
         if name == "ping":
@@ -346,6 +364,7 @@ def test_settings() -> Settings:
         SIMULATOR_ENABLED=True,
         SIMULATOR_INTERVAL_SECONDS=3.0,
         REDIS_URL="",
+        PUSH_ENABLED=False,
         LOG_LEVEL="WARNING",
     )
 
@@ -454,6 +473,15 @@ async def app(test_settings: Settings, fake_db: FakeDatabase):
         _MockInningsSummaryProvider(),
     )
 
+    class _DisabledPushProvider:
+        enabled = False
+
+        async def send(self, subscription, payload) -> None:
+            pass
+
+    push_repo = PushSubscriptionRepository(fake_db)
+    push_worker = WicketPushWorker(match_repo, ball_repo, push_repo, _DisabledPushProvider())
+
     await match_service.ensure_demo_match()
     await prediction_service.reconcile_pending_predictions("demo")
     application.state.ball_repo = ball_repo
@@ -464,6 +492,8 @@ async def app(test_settings: Settings, fake_db: FakeDatabase):
     application.state.commentary_worker = commentary_worker
     application.state.ask_service = ask_service
     application.state.innings_summary_service = innings_summary_service
+    application.state.push_repo = push_repo
+    application.state.push_worker = push_worker
     yield application
     await ws_manager.close_all()
     await db_manager.close()
